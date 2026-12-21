@@ -261,8 +261,8 @@ impl<'a> Page<'a> {
                     for stream in array.filter_iter::<Stream<'_>>() {
                         if let Ok(data) = stream.decoded_data() {
                             collected.extend_from_slice(&data);
-                            // Streams must have at least one whitespace in-between.
-                            collected.push(b' ');
+                            // An end-of-line also ends a trailing comment.
+                            collected.push(b'\n');
                         }
                     }
 

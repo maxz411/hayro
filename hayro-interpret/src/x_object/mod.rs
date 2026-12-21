@@ -61,7 +61,7 @@ impl<'a> XObject<'a> {
     }
 }
 
-fn xobject_oc(dict: &Dict<'_>, context: &mut Context<'_>) -> bool {
+pub(crate) fn begin_oc(dict: &Dict<'_>, context: &mut Context<'_>) -> bool {
     let Some(oc_dict) = dict.get::<Dict<'_>>(OC) else {
         return false;
     };

@@ -1,4 +1,4 @@
-use super::xobject_oc;
+use super::begin_oc;
 use crate::context::Context;
 use crate::device::Device;
 use crate::{ClipPath, FillRule, interpret};
@@ -67,7 +67,7 @@ impl<'a> FormXObject<'a> {
             return;
         }
 
-        let has_oc = xobject_oc(&self.dict, context);
+        let has_oc = begin_oc(&self.dict, context);
         if !context.ocg_state.is_visible() {
             if has_oc {
                 context.ocg_state.end_marked_content();

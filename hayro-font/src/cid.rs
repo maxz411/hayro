@@ -516,7 +516,11 @@ fn read_cid_system_info(descendant_font: &Dict<'_>) -> Option<CharacterCollectio
     Some(CharacterCollection { family, supplement })
 }
 
-fn read_encoding(object: &Object<'_>, cmap_resolver: &CMapResolverFn, depth: u32) -> Option<CMap> {
+pub(crate) fn read_encoding(
+    object: &Object<'_>,
+    cmap_resolver: &CMapResolverFn,
+    depth: u32,
+) -> Option<CMap> {
     const MAX_DEPTH: u32 = 16;
     if depth >= MAX_DEPTH {
         return None;
@@ -538,8 +542,8 @@ fn read_encoding(object: &Object<'_>, cmap_resolver: &CMapResolverFn, depth: u32
         Object::Stream(s) => {
             if let Some(base @ (Object::Name(_) | Object::Stream(_))) =
                 s.dict().get::<Object<'_>>(USE_CMAP)
+                && let Some(base) = read_encoding(&base, cmap_resolver, depth + 1)
             {
-                let base = read_encoding(&base, cmap_resolver, depth + 1)?;
                 return CMap::parse_with_base(&s.decoded_data().ok()?, base);
             }
 

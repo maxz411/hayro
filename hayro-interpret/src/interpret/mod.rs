@@ -146,21 +146,19 @@ fn estimate_decoded_image_bytes(img: &ImageXObject<'_>) -> Option<u64> {
         u64::from(mw).checked_mul(u64::from(mh))
     };
 
-    let mask_bytes = if dict.get::<u8>(SMASK_IN_DATA) == Some(1) {
-        if let Some(smask) = dict.get::<Stream<'_>>(SMASK) {
-            // `resolve_matte` decodes `/SMask` ahead of `SMaskInData` when `/Matte` applies.
-            mask_stream_bytes(&smask)?.max(pixels)
-        } else if dict.contains_key(SMASK) {
-            return None;
-        } else {
-            pixels
-        }
-    } else if let Some(mask_stream) = dict
+    // Embedded alpha replaces the mask only in images whose decoder produces one.
+    let smask_in_data = matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2));
+    let mask_bytes = if let Some(mask_stream) = dict
         .get::<Stream<'_>>(SMASK)
         .or_else(|| dict.get::<Stream<'_>>(MASK))
     {
-        mask_stream_bytes(&mask_stream)?
-    } else if dict.get::<Array<'_>>(MASK).is_some() {
+        let bytes = mask_stream_bytes(&mask_stream)?;
+        if smask_in_data {
+            bytes.max(pixels)
+        } else {
+            bytes
+        }
+    } else if smask_in_data || dict.get::<Array<'_>>(MASK).is_some() {
         pixels
     } else if dict.contains_key(SMASK) || dict.contains_key(MASK) {
         // Unresolved or non-standard mask entry: size cannot be bounded.
@@ -403,6 +401,15 @@ fn interpret_annotation<'a>(
 
     if flags & (ANNOTATION_HIDDEN | ANNOTATION_NO_VIEW) != 0 {
         return;
+    }
+
+    if crate::x_object::begin_oc(annot, context) {
+        let visible = context.ocg_state.is_visible();
+        context.ocg_state.end_marked_content();
+
+        if !visible {
+            return;
+        }
     }
 
     if let Some(apx) = appearance_stream(annot).and_then(|o| FormXObject::new(&o)) {

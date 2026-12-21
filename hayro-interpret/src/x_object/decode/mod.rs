@@ -142,10 +142,12 @@ fn fix_image_length<T: Copy>(
     filler: T,
     num_components: usize,
 ) -> Option<()> {
-    let row_len = width as usize * num_components;
+    let row_len = (width as usize).checked_mul(num_components)?;
 
-    if (row_len * *height as usize) <= image.len() {
-        image.truncate(row_len * *height as usize);
+    if let Some(len) = row_len.checked_mul(*height as usize)
+        && len <= image.len()
+    {
+        image.truncate(len);
     } else {
         *height = image.len().div_ceil(row_len) as u32;
 

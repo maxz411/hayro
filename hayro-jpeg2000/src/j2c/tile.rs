@@ -169,6 +169,7 @@ fn parse_tile_part<'a>(
     let num_components = tile.component_infos.len();
 
     let mut ppt_headers = vec![];
+    let mut has_tile_coc = vec![false; num_components];
 
     loop {
         // Some files have tile-parts without an SOD marker.
@@ -201,9 +202,13 @@ fn parse_tile_part<'a>(
                 tile.num_layers = cod.num_layers;
                 tile.progression_order = cod.progression_order;
 
-                for component in &mut tile.component_infos {
+                for (component, has_coc) in tile.component_infos.iter_mut().zip(&has_tile_coc) {
                     component.coding_style.flags.raw |= cod.component_parameters.flags.raw;
-                    component.coding_style.parameters = cod.component_parameters.clone().parameters;
+
+                    if !has_coc {
+                        component.coding_style.parameters =
+                            cod.component_parameters.clone().parameters;
+                    }
                 }
             }
             markers::COC => {
@@ -219,6 +224,7 @@ fn parse_tile_part<'a>(
 
                 old.coding_style.parameters = coc.parameters;
                 old.coding_style.flags.raw |= coc.flags.raw;
+                has_tile_coc[component_index as usize] = true;
             }
             markers::QCD => {
                 reader.read_marker()?;

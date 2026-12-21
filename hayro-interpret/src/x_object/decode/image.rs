@@ -31,8 +31,12 @@ pub(crate) fn decode_image_cropped(
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if u64::from(obj.width()) * u64::from(obj.height()) >= 131_072 {
         let dict = obj.stream.dict();
-        let has_smask_in_data = dict.get::<u8>(SMASK_IN_DATA) == Some(1);
-        if !has_smask_in_data
+        let may_have_embedded_alpha = matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2))
+            && obj
+                .stream
+                .filters()
+                .contains(&hayro_syntax::Filter::JpxDecode);
+        if !may_have_embedded_alpha
             && let Some(s_mask) = dict
                 .get::<Stream<'_>>(SMASK)
                 .or_else(|| dict.get::<Stream<'_>>(MASK))
@@ -277,36 +281,46 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 
     fn decode_alpha(&mut self, image: &mut ImageData) -> Option<LumaData> {
-        if let Some((alpha, matte_rgb)) = self.resolve_matte()
-            && alpha.width == self.ctx.width
-            && alpha.height == self.ctx.height
-        {
-            unpremultiply(image, &alpha.data, &matte_rgb);
-
-            return Some(alpha);
-        }
-
-        // Drop an invalid alpha channel so the image itself still renders (PDFJS-19611).
         let dict = self.obj.stream.dict();
+        let smask_in_data = dict.get::<u8>(SMASK_IN_DATA);
 
-        if let Some(1) = dict.get::<u8>(SMASK_IN_DATA) {
-            let mut data = self
+        // Only decoders of formats with an alpha channel, like JPEG 2000, produce one.
+        if let Some(1 | 2) = smask_in_data
+            && let Some(mut data) = self
                 .ctx
                 .decoded
                 .image_data
                 .as_mut()
-                .and_then(|image| image.alpha.take())?;
+                .and_then(|image| image.alpha.take())
+        {
+            // Drop an invalid alpha channel so the image itself still renders (PDFJS-19611).
             fix_image_length(&mut data, self.ctx.width, &mut self.ctx.height, 0, 1)?;
 
-            Some(LumaData {
+            if smask_in_data == Some(2) {
+                unpremultiply(image, &data, &[0; 3]);
+            }
+
+            return Some(LumaData {
                 data,
                 width: self.ctx.width,
                 height: self.ctx.height,
                 interpolate: self.obj.interpolate,
                 scale_factors: self.ctx.scale_factors,
-            })
-            // `SMask` takes precedence over `Mask`.
-        } else if let Some(s_mask) = dict
+            });
+        }
+
+        if let Some((alpha, matte_rgb)) = self.resolve_matte() {
+            let alpha = alpha?;
+
+            if alpha.width == self.ctx.width && alpha.height == self.ctx.height {
+                unpremultiply(image, &alpha.data, &matte_rgb);
+            }
+
+            return Some(alpha);
+        }
+
+        // `SMask` takes precedence over `Mask`.
+        if let Some(s_mask) = dict
             .get::<Stream<'_>>(SMASK)
             .or_else(|| dict.get::<Stream<'_>>(MASK))
         {
@@ -323,7 +337,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         }
     }
 
-    fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {
+    fn resolve_matte(&self) -> Option<(Option<LumaData>, [u8; 3])> {
         let s_mask = self.obj.stream.dict().get::<Stream<'_>>(SMASK)?;
         let matte = s_mask.dict().get::<ColorComponents>(MATTE)?;
 
@@ -335,10 +349,11 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         let mut matte_rgb = [0_u8; 3];
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
-        let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
         // Match `decode_context`: decode at full resolution when `/Matte` applies so
         // unpremultiplication sees identical dimensions.
-        let alpha = decode_mask(&mask_obj, None)?.luma;
+        let alpha = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)
+            .and_then(|mask_obj| decode_mask(&mask_obj, None))
+            .map(|decoded| decoded.luma);
 
         Some((alpha, matte_rgb))
     }

@@ -690,7 +690,7 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.jump(pos);
     finder.forward_tag(needle)?;
     finder.skip_white_spaces_and_comments();
-    finder.read_without_context::<i32>()?.try_into().ok()
+    finder.read_without_context::<usize>()
 }
 
 /// Where an object is stored, by the cross-reference data.
@@ -867,13 +867,13 @@ fn populate_from_xref_table<'a>(
 
     let mut max_obj = 0;
 
-    if let Some(prev) = trailer.get::<i32>(PREV) {
-        populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = trailer.get::<usize>(PREV) {
+        populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     // In hybrid files, `XRefStm` entries override `Prev` ones.
-    if let Some(xref_stm) = trailer.get::<i32>(XREF_STM) {
-        populate_xref_impl_inner(data, xref_stm as usize, insert_map, visited)?;
+    if let Some(xref_stm) = trailer.get::<usize>(XREF_STM) {
+        populate_xref_impl_inner(data, xref_stm, insert_map, visited)?;
     }
 
     while let Some(header) = reader.read_without_context::<SubsectionHeader>() {
@@ -893,6 +893,12 @@ fn populate_from_xref_table<'a>(
                     ObjectIdentifier::new(obj_number, entry.gen_number),
                     EntryType::Normal(entry.offset),
                 );
+            } else if entry.gen_number > 0 {
+                let id = ObjectIdentifier::new(obj_number, entry.gen_number - 1);
+                // Hybrid files list objects of the `XRefStm` as free here.
+                if matches!(insert_map.get(&id), Some(EntryType::Normal(_))) {
+                    insert_map.remove(&id);
+                }
             }
         }
     }
@@ -910,8 +916,8 @@ fn populate_from_xref_stream<'a>(
         .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
         .get();
 
-    if let Some(prev) = stream.dict().get::<i32>(PREV) {
-        let _ = populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = stream.dict().get::<usize>(PREV) {
+        let _ = populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     let size = stream.dict().get::<u32>(SIZE)?;
@@ -987,15 +993,23 @@ fn xref_stream_subsection<'a>(
         let f_type = if f1_len == 0 {
             1
         } else {
-            // TODO: Support a first-field width other than 1.
-            xref_reader.read_bytes(1)?[0]
+            xref_stream_num(xref_reader.read_bytes(f1_len as usize)?)?
         };
 
         let obj_number = start.checked_add(i)?;
 
         match f_type {
             0 => {
-                xref_reader.skip_bytes(f2_len as usize + f3_len as usize)?;
+                xref_reader.skip_bytes(f2_len as usize)?;
+                let next_gen = if f3_len > 0 {
+                    xref_stream_num(xref_reader.read_bytes(f3_len as usize)?)?
+                } else {
+                    0
+                };
+
+                if let Some(gen_number) = next_gen.checked_sub(1) {
+                    insert_map.remove(&ObjectIdentifier::new(obj_number, gen_number as i32));
+                }
             }
             1 => {
                 let offset = if f2_len > 0 {

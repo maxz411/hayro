@@ -29,7 +29,7 @@ use hayro_cmap::{BfString, CMap, CMapName, CharacterCollection};
 use hayro_syntax::object::Name;
 use hayro_syntax::object::dict::keys::SUBTYPE;
 use hayro_syntax::object::dict::keys::*;
-use hayro_syntax::object::{Dict, Stream};
+use hayro_syntax::object::{Dict, Object, Stream};
 use kurbo::{BezPath, Vec2};
 use outline::OutlineFont;
 use program::FontProgram;
@@ -760,9 +760,7 @@ pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
 
 pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
     if let Some(stream) = dict.get::<Stream<'_>>(TO_UNICODE) {
-        let data = stream.decoded_data().ok()?;
-        let resolver = cmap_resolver.clone();
-        return CMap::parse(&data, move |n| (resolver)(n));
+        return cid::read_encoding(&Object::Stream(stream), cmap_resolver, 0);
     }
 
     // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).

@@ -282,7 +282,7 @@ fn decode_tile<'a, 'b>(
                     &mut local_ctx,
                     idx,
                     header,
-                    component_info.wavelet_transform(),
+                    tile.component_infos[idx].wavelet_transform(),
                     final_offset,
                     cancel,
                 )?;
@@ -341,7 +341,7 @@ fn decode_tile<'a, 'b>(
             tile_ctx,
             idx,
             header,
-            component_info.wavelet_transform(),
+            tile.component_infos[idx].wavelet_transform(),
             final_offset,
             cancel,
         );
@@ -379,8 +379,8 @@ fn decode_tile_detached<'a>(
     build::build(tile, storage, header.skipped_resolution_levels, cancel)?;
     segment::parse(tile, progression_iterator, header, storage, cancel)?;
 
-    let mut outputs = Vec::with_capacity(header.component_infos.len());
-    for (idx, component_info) in header.component_infos.iter().enumerate() {
+    let mut outputs = Vec::with_capacity(tile.component_infos.len());
+    for (idx, component_info) in tile.component_infos.iter().enumerate() {
         cancel.check()?;
         let count = storage.tile_decompositions[idx].coefficient_count;
         let mut coeffs = core::mem::take(&mut storage.coefficients);
