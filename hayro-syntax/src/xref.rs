@@ -18,7 +18,7 @@ use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
-use crate::sync::{Arc, FxHashMap, RwLock, RwLockExt};
+use crate::sync::{Arc, FxHashMap, OnceLock};
 use crate::trivia::is_white_space_character;
 use crate::util::findr_needle;
 use crate::{PdfData, object};
@@ -29,7 +29,6 @@ use alloc::vec::Vec;
 use core::cmp::max;
 use core::iter;
 use core::ops::{Deref, Range};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const XREF_ENTRY_LEN: usize = 20;
 
@@ -42,7 +41,7 @@ pub(crate) enum XRefError {
 pub(crate) fn root_xref(data: PdfData, password: &Secret) -> Result<XRef, XRefError> {
     let mut xref_map = FxHashMap::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
-    let trailer =
+    let (trailer, xref_depth) =
         populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map).ok_or(XRefError::Unknown)?;
 
     XRef::new(
@@ -51,6 +50,7 @@ pub(crate) fn root_xref(data: PdfData, password: &Secret) -> Result<XRef, XRefEr
         XRefInput::TrailerDictData(trailer),
         false,
         Some(xref_pos),
+        Some(xref_depth),
         password,
     )
 }
@@ -59,7 +59,16 @@ pub(crate) fn fallback(data: PdfData, password: &Secret) -> Option<XRef> {
     let (xref_map, xref_input) = fallback_xref_map(&data, password);
 
     if let Some(xref_input) = xref_input {
-        XRef::new(data.clone(), xref_map, xref_input, true, None, password).ok()
+        XRef::new(
+            data.clone(),
+            xref_map,
+            xref_input,
+            true,
+            None,
+            None,
+            password,
+        )
+        .ok()
     } else {
         None
     }
@@ -231,6 +240,7 @@ fn fallback_xref_map_inner<'a>(
             XRefInput::TrailerDictData(trailer_dict.as_ref().map(|d| d.data()).unwrap()),
             true,
             None,
+            None,
             password,
         ) {
             let ctx = ReaderContext::new(&xref, false);
@@ -264,6 +274,7 @@ impl XRef {
         input: XRefInput<'_>,
         repaired: bool,
         last_xref_pos: Option<usize>,
+        xref_depth: Option<usize>,
         password: &Secret,
     ) -> Result<Self, XRefError> {
         // The trailer can only be resolved once the xref exists.
@@ -279,13 +290,15 @@ impl XRef {
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
-            map: Arc::new(RwLock::new(MapRepr::new(xref_map, repaired))),
+            map: Arc::new(MapRepr::new(xref_map, repaired)),
+            repaired: OnceLock::new(),
             decryptor: None,
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
             trailer_data,
             trailer,
             last_xref_pos,
+            xref_depth,
             overlay: None,
             password: password.clone(),
         })));
@@ -310,7 +323,7 @@ impl XRef {
         match &mut xref.0 {
             Inner::Dummy => unreachable!(),
             Inner::Some(r) => {
-                let mutable = Arc::make_mut(r);
+                let mutable = Arc::get_mut(r).unwrap();
                 mutable.decryptor = decryptor.clone().map(Arc::new);
             }
         }
@@ -370,7 +383,7 @@ impl XRef {
         match &mut xref.0 {
             Inner::Dummy => unreachable!(),
             Inner::Some(r) => {
-                let mutable = Arc::make_mut(r);
+                let mutable = Arc::get_mut(r).unwrap();
                 mutable.trailer_data = trailer_data;
                 mutable.decryptor = decryptor.map(Arc::new);
                 mutable.has_ocgs = has_ocgs;
@@ -381,6 +394,30 @@ impl XRef {
         Ok(xref)
     }
 
+    /// Whether this cross-reference table is an incremental overlay over a base
+    /// PDF whose appended bytes are stored separately from [`Pdf::data`](crate::Pdf::data).
+    pub fn is_overlay(&self) -> bool {
+        matches!(&self.0, Inner::Some(r) if r.overlay.is_some())
+    }
+
+    pub(crate) fn full_bytes_len(&self) -> usize {
+        match &self.0 {
+            Inner::Dummy => 0,
+            Inner::Some(r) => match &r.overlay {
+                Some(ov) => ov.offset.saturating_add(ov.data.get().as_ref().len()),
+                None => r.data.get().as_ref().len(),
+            },
+        }
+    }
+
+    pub(crate) fn combined_bytes(&self) -> Option<Vec<u8>> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let ov = r.overlay.as_ref()?;
+        Some(combined_overlay_bytes(r.data.get().as_ref(), ov))
+    }
+
     pub(crate) fn with_update(base: &Self, update: PdfData, offset: usize) -> Option<Self> {
         let Inner::Some(base_repr) = &base.0 else {
             return None;
@@ -389,15 +426,16 @@ impl XRef {
             return None;
         }
         let base_last_xref_pos = base_repr.last_xref_pos?;
+        let new_depth = base_repr.xref_depth?.checked_add(1)?;
+        if new_depth > MAX_XREF_CHAIN_DEPTH {
+            return None;
+        }
         let base_len = base_repr.data.get().as_ref().len();
         if offset < base_len {
             return None;
         }
-        {
-            let locked = base_repr.map.get();
-            if locked.repaired {
-                return None;
-            }
+        if base_repr.map.repaired || base_repr.repaired.get().is_some() {
+            return None;
         }
 
         let update_bytes = update.as_ref();
@@ -441,13 +479,10 @@ impl XRef {
             old_trailer.get_ref(INFO).map(|r| r.obj_number),
             old_trailer.get_ref(ENCRYPT).map(|r| r.obj_number),
         ];
-        {
-            let locked = base_repr.map.get();
-            if delta_map.keys().any(|id| {
-                protected.contains(&Some(id.obj_number)) || locked.is_obj_stream(id.obj_number)
-            }) {
-                return None;
-            }
+        if delta_map.keys().any(|id| {
+            protected.contains(&Some(id.obj_number)) || base_repr.map.is_obj_stream(id.obj_number)
+        }) {
+            return None;
         }
 
         let start = (trailer_bytes.as_ptr() as usize).wrapping_sub(update_bytes.as_ptr() as usize);
@@ -461,12 +496,12 @@ impl XRef {
             offset,
             xref_map: delta_map,
             trailer: start..end,
-            repaired: AtomicBool::new(false),
         });
 
         Some(Self(Inner::Some(Arc::new(SomeRepr {
             data: base_repr.data.clone(),
             map: base_repr.map.clone(),
+            repaired: OnceLock::new(),
             metadata: base_repr.metadata.clone(),
             decryptor: base_repr.decryptor.clone(),
             has_ocgs: base_repr.has_ocgs,
@@ -474,6 +509,7 @@ impl XRef {
             trailer_data: base_repr.trailer_data,
             trailer: None,
             last_xref_pos: Some(xref_pos),
+            xref_depth: Some(new_depth),
             overlay: Some(overlay),
         }))))
     }
@@ -489,12 +525,11 @@ impl XRef {
             return None;
         };
         let ov = r.overlay.as_ref()?;
-        let map_arc = r.map.clone();
-        let highest = map_arc.get().highest_obj_num;
+        let base_map = &r.map;
         Some((
             &ov.xref_map,
-            move |id| map_arc.get().xref_map.contains_key(&id),
-            highest,
+            move |id| base_map.xref_map.contains_key(&id),
+            base_map.highest_obj_num,
         ))
     }
 
@@ -517,19 +552,19 @@ impl XRef {
         if ov.offset < base_len {
             return None;
         }
-        let locked = br.map.get();
-        if locked.max_offset >= base_len {
+        let base_map = &br.map;
+        if base_map.max_offset >= base_len {
             return None;
         }
         let mut rewritten = BTreeSet::new();
         for id in ov.xref_map.keys() {
-            if locked.is_obj_stream(id.obj_number) {
+            if base_map.is_obj_stream(id.obj_number) {
                 // Rewriting an object stream takes every object in it along: fall back.
                 return None;
             }
-            if locked.xref_map.contains_key(id) {
+            if base_map.xref_map.contains_key(id) {
                 rewritten.insert(*id);
-            } else if locked
+            } else if base_map
                 .highest_obj_num
                 .is_some_and(|max| id.obj_number <= max)
             {
@@ -548,16 +583,18 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => 0,
             Inner::Some(r) => {
-                let locked = r.map.get();
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.xref_map.len();
+                }
                 match &r.overlay {
-                    None => locked.xref_map.len(),
+                    None => r.map.xref_map.len(),
                     Some(ov) => {
                         let extra = ov
                             .xref_map
                             .keys()
-                            .filter(|k| !locked.xref_map.contains_key(k))
+                            .filter(|k| !r.map.xref_map.contains_key(k))
                             .count();
-                        locked.xref_map.len() + extra
+                        r.map.xref_map.len() + extra
                     }
                 }
             }
@@ -588,12 +625,7 @@ impl XRef {
     pub fn is_repaired(&self) -> bool {
         match &self.0 {
             Inner::Dummy => false,
-            Inner::Some(r) => {
-                r.map.get().repaired
-                    || r.overlay
-                        .as_ref()
-                        .is_some_and(|ov| ov.repaired.load(Ordering::Acquire))
-            }
+            Inner::Some(r) => r.map.repaired || r.repaired.get().is_some(),
         }
     }
 
@@ -616,7 +648,6 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => Vec::new(),
             Inner::Some(r) => {
-                let locked = r.map.get();
                 let to_loc = |(id, entry): (&ObjectIdentifier, &EntryType)| {
                     let location = match *entry {
                         EntryType::Normal(offset) => ObjectLocation::Offset(offset),
@@ -626,12 +657,15 @@ impl XRef {
                     };
                     (*id, location)
                 };
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.xref_map.iter().map(to_loc).collect();
+                }
                 match &r.overlay {
-                    None => locked.xref_map.iter().map(to_loc).collect(),
+                    None => r.map.xref_map.iter().map(to_loc).collect(),
                     Some(ov) => {
-                        let mut out = Vec::with_capacity(locked.xref_map.len() + ov.xref_map.len());
+                        let mut out = Vec::with_capacity(r.map.xref_map.len() + ov.xref_map.len());
                         out.extend(
-                            locked
+                            r.map
                                 .xref_map
                                 .iter()
                                 .filter(|(id, _)| !ov.xref_map.contains_key(id))
@@ -650,7 +684,10 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => None,
             Inner::Some(r) => {
-                let base_max = r.map.get().highest_obj_num;
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.highest_obj_num;
+                }
+                let base_max = r.map.highest_obj_num;
                 match &r.overlay {
                     None => base_max,
                     Some(ov) => {
@@ -677,9 +714,11 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
             Inner::Some(r) => {
-                let locked = r.map.get();
-                let ov_map = r.overlay.as_ref().map(|ov| &ov.xref_map);
-                let mut elements = locked
+                let (base_map, ov_map) = match r.repaired.get() {
+                    Some(rep) => (&rep.map, None),
+                    None => (&*r.map, r.overlay.as_ref().map(|ov| &ov.xref_map)),
+                };
+                let mut elements = base_map
                     .xref_map
                     .iter()
                     .filter(|(id, _)| ov_map.is_none_or(|m| !m.contains_key(id)))
@@ -688,7 +727,7 @@ impl XRef {
                             EntryType::Normal(o) => (*o, 0),
                             EntryType::ObjStream(id, index) => {
                                 if let Some(EntryType::Normal(offset)) =
-                                    locked.xref_map.get(&ObjectIdentifier::new(*id, 0))
+                                    base_map.xref_map.get(&ObjectIdentifier::new(*id, 0))
                                 {
                                     (*offset, *index)
                                 } else {
@@ -735,19 +774,21 @@ impl XRef {
             unreachable!();
         };
 
-        if let Some(ov) = &r.overlay {
-            // Never mutate the shared base map from an overlay view.
-            ov.repaired.store(true, Ordering::Release);
+        if r.map.repaired {
             return;
         }
 
-        let mut locked = r.map.put();
-        if locked.repaired {
-            return;
-        }
-
-        let (xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
-        *locked = MapRepr::new(xref_map, true);
+        let _ = r.repaired.get_or_init(|| {
+            let full_data: PdfData = match &r.overlay {
+                Some(ov) => combined_overlay_bytes(r.data.get().as_ref(), ov).into(),
+                None => r.data.get().clone(),
+            };
+            let (xref_map, _) = fallback_xref_map(&full_data, &r.password);
+            RepairedState {
+                data: Arc::new(Data::new(full_data)),
+                map: MapRepr::new(xref_map, true),
+            }
+        });
     }
 
     pub(crate) fn encryption(&self) -> Option<crate::crypto::Encryption> {
@@ -834,40 +875,33 @@ impl XRef {
         ctx.set_obj_number(id);
         ctx.set_in_content_stream(false);
 
-        if let Some(ov) = &repr.overlay
-            && let Some(&EntryType::Normal(virtual_offset)) = ov.xref_map.get(&id)
-        {
-            let local_offset = virtual_offset.checked_sub(ov.offset)?;
-            let mut r = Reader::new(ov.data.get().as_ref());
-            ctx.set_in_object_stream(false);
-            r.jump(local_offset);
+        let (data, map, was_repaired) = if let Some(rep) = repr.repaired.get() {
+            (&rep.data, &rep.map, true)
+        } else {
+            if let Some(ov) = &repr.overlay
+                && let Some(&EntryType::Normal(virtual_offset)) = ov.xref_map.get(&id)
+            {
+                let local_offset = virtual_offset.checked_sub(ov.offset)?;
+                let mut r = Reader::new(ov.data.get().as_ref());
+                ctx.set_in_object_stream(false);
+                r.jump(local_offset);
 
-            if let Some(object) = r.read_with_context::<IndirectObject<T>>(&ctx) {
-                if object.id() == &id {
-                    return Some(object.get());
+                if let Some(object) = r.read_with_context::<IndirectObject<T>>(&ctx) {
+                    if object.id() == &id {
+                        return Some(object.get());
+                    }
+                } else if r.skip::<IndirectObject<Object<'_>>>(false).is_some() {
+                    return None;
                 }
-            } else if r.skip::<IndirectObject<Object<'_>>>(false).is_some() {
-                return None;
+
+                return self.repair_and_get(id, caller_ctx, !may_repair);
             }
 
-            let was_repaired = ov.repaired.load(Ordering::Acquire);
-            return self.repair_and_get(id, caller_ctx, was_repaired || !may_repair);
-        }
-
-        // The flag must describe the map this entry came from.
-        let (entry, was_repaired) = {
-            let locked = repr.map.get();
-            (
-                *locked.xref_map.get(&id)?,
-                locked.repaired
-                    || repr
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|ov| ov.repaired.load(Ordering::Acquire)),
-            )
+            (&repr.data, &*repr.map, repr.map.repaired)
         };
 
-        let mut r = Reader::new(repr.data.get().as_ref());
+        let entry = *map.xref_map.get(&id)?;
+        let mut r = Reader::new(data.get().as_ref());
 
         match entry {
             EntryType::Normal(offset) => {
@@ -894,16 +928,13 @@ impl XRef {
                     return None;
                 }
 
-                if !matches!(
-                    repr.map.get().xref_map.get(&obj_stream_id),
-                    Some(EntryType::Normal(_))
-                ) {
+                if !matches!(map.xref_map.get(&obj_stream_id), Some(EntryType::Normal(_))) {
                     return None;
                 }
 
                 ctx.parent_chain_push(id);
 
-                let object_stream = repr.data.object_stream(obj_stream_id, &ctx)?;
+                let object_stream = data.object_stream(obj_stream_id, &ctx)?;
 
                 if object_stream.obj_number(index) == Some(id.obj_number) {
                     return object_stream.get(index, &ctx);
@@ -1012,12 +1043,26 @@ impl MapRepr {
 }
 
 #[derive(Debug)]
+struct RepairedState {
+    data: Arc<Data>,
+    map: MapRepr,
+}
+
+#[derive(Debug)]
 struct OverlayRepr {
     data: Arc<Data>,
     offset: usize,
     xref_map: XrefMap,
     trailer: Range<usize>,
-    repaired: AtomicBool,
+}
+
+fn combined_overlay_bytes(base_bytes: &[u8], ov: &OverlayRepr) -> Vec<u8> {
+    let update_bytes = ov.data.get().as_ref();
+    let mut combined = Vec::with_capacity(ov.offset.saturating_add(update_bytes.len()));
+    combined.extend_from_slice(base_bytes);
+    combined.resize(ov.offset, b' ');
+    combined.extend_from_slice(update_bytes);
+    combined
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -1037,10 +1082,11 @@ impl TrailerData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SomeRepr {
     data: Arc<Data>,
-    map: Arc<RwLock<MapRepr>>,
+    map: Arc<MapRepr>,
+    repaired: OnceLock<RepairedState>,
     metadata: Arc<Metadata>,
     decryptor: Option<Arc<Decryptor>>,
     has_ocgs: bool,
@@ -1050,6 +1096,8 @@ struct SomeRepr {
     trailer: Option<Range<usize>>,
     /// Virtual offset of the newest xref section, when opened from valid xref data.
     last_xref_pos: Option<usize>,
+    /// Number of cross-reference sections in the `/Prev` / `/XRefStm` chain.
+    xref_depth: Option<usize>,
     /// Incremental revision layered on top of `data` and `map`.
     overlay: Option<Arc<OverlayRepr>>,
 }
@@ -1098,9 +1146,14 @@ impl XRefEntry {
     }
 }
 
-fn populate_xref_impl<'a>(data: &'a [u8], pos: usize, xref_map: &mut XrefMap) -> Option<&'a [u8]> {
+fn populate_xref_impl<'a>(
+    data: &'a [u8],
+    pos: usize,
+    xref_map: &mut XrefMap,
+) -> Option<(&'a [u8], usize)> {
     let mut visited = BTreeSet::new();
-    populate_xref_impl_inner(data, pos, xref_map, &mut visited)
+    let trailer = populate_xref_impl_inner(data, pos, xref_map, &mut visited)?;
+    Some((trailer, visited.len()))
 }
 
 const MAX_XREF_CHAIN_DEPTH: usize = 256;

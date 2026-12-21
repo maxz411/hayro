@@ -61,6 +61,9 @@ impl Expected {
     /// as it does over one buffer that holds the base and appends updates,
     /// nothing is copied or compared byte for byte.
     pub fn verify(&self, base: &Pdf, saved: &Pdf) -> Result<(), Error> {
+        if base.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         let (old, new) = (base.data().as_ref(), saved.data().as_ref());
         let prefix = new.get(..old.len()).ok_or(Error::Damaged)?;
         if prefix.as_ptr() != old.as_ptr() && prefix != old {

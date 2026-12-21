@@ -527,3 +527,97 @@ fn incremental_open_matches_full_open_on_encrypted_pdf() {
     assert_eq!(update.expected.verify(&pdf, &inc), Ok(()));
     assert_eq!(found(&inc), found(&full));
 }
+
+#[test]
+fn overlay_is_refused_as_edit_base() {
+    let data = base(false, Annots::Absent);
+    let base = Pdf::new(data).unwrap();
+    let editable = hayro_edit::check(&base).unwrap();
+    let offset = base.data().as_ref().len();
+    let upd = add_all(0).write(&base, &editable, offset, None).unwrap();
+    let overlay = Pdf::with_update(&base, upd.bytes, offset).unwrap();
+    assert!(
+        overlay
+            .xref()
+            .overlay_rewritten_base_objects(base.xref(), base.data().as_ref().len())
+            .is_some()
+    );
+
+    assert_eq!(hayro_edit::check(&overlay), Err(Error::OverlayBase));
+    assert_eq!(
+        add_all(0).write(&overlay, &editable, offset, None).err(),
+        Some(Error::OverlayBase)
+    );
+    assert_eq!(
+        add_all(0).update(&overlay, offset, None),
+        Err(Error::OverlayBase)
+    );
+    assert_eq!(add_all(0).apply(&overlay, None), Err(Error::OverlayBase));
+    assert_eq!(
+        Layer::default().apply(&overlay, None),
+        Err(Error::OverlayBase)
+    );
+    assert_eq!(
+        upd.expected.verify(&overlay, &overlay),
+        Err(Error::OverlayBase)
+    );
+}
+
+#[test]
+fn base_repair_does_not_fail_verify_on_overlay() {
+    // Build a PDF with an unreferenced object whose xref offset is stale.
+    let objects: [&[u8]; 6] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        b"<< /Length 12 >>\nstream\n0 0 10 10 re\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Extra 99 >>",
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        bytes.extend_from_slice(obj);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let stale_off = offsets[5] + 4;
+    let xref_pos = bytes.len();
+    bytes.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for (i, off) in offsets.into_iter().enumerate() {
+        let written = if i == 5 { stale_off } else { off };
+        bytes.extend_from_slice(format!("{written:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let base = Pdf::new(bytes.clone()).unwrap();
+    let editable = hayro_edit::check(&base).unwrap();
+    let offset = bytes.len();
+    let upd = add_all(0).write(&base, &editable, offset, None).unwrap();
+    let overlay = Pdf::with_update(&base, upd.bytes.clone(), offset).unwrap();
+
+    let mut comb = bytes;
+    comb.extend_from_slice(&upd.bytes);
+    let full = Pdf::new(comb).unwrap();
+
+    // Trigger lazy repair on `base` by reading the stale object.
+    assert!(
+        base.xref()
+            .get::<Dict<'_>>(ObjectIdentifier::new(6, 0))
+            .is_some()
+    );
+    assert!(base.xref().is_repaired());
+
+    // `full` passes verify against `base`; `overlay` must agree.
+    assert_eq!(upd.expected.verify(&base, &full), Ok(()));
+    assert_eq!(upd.expected.verify(&base, &overlay), Ok(()));
+}

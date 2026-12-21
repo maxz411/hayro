@@ -84,8 +84,8 @@ impl Pdf {
         update: impl Into<PdfData>,
         offset: usize,
     ) -> Result<Self, LoadPdfError> {
-        let base_bytes = base.data.as_ref();
-        if offset < base_bytes.len() {
+        let base_full_len = base.xref.full_bytes_len();
+        if offset < base_full_len {
             return Err(LoadPdfError::Invalid);
         }
 
@@ -103,8 +103,22 @@ impl Pdf {
         }
 
         let update_bytes = update.as_ref();
-        let mut combined = Vec::with_capacity(offset.saturating_add(update_bytes.len()));
-        combined.extend_from_slice(base_bytes);
+        let mut combined = match base.xref.combined_bytes() {
+            Some(mut bytes) => {
+                bytes.reserve(
+                    offset
+                        .saturating_sub(bytes.len())
+                        .saturating_add(update_bytes.len()),
+                );
+                bytes
+            }
+            None => {
+                let base_bytes = base.data.as_ref();
+                let mut bytes = Vec::with_capacity(offset.saturating_add(update_bytes.len()));
+                bytes.extend_from_slice(base_bytes);
+                bytes
+            }
+        };
         combined.resize(offset, b' ');
         combined.extend_from_slice(update_bytes);
         match base.encryption() {
@@ -452,5 +466,248 @@ mod tests {
                 .is_none()
         );
         assert!(updated.pages()[0].page_stream().is_none());
+    }
+
+    #[test]
+    fn with_update_on_overlay_preserves_first_update() {
+        let (base_bytes, prev_xref) = build_simple_pdf();
+        let base = Pdf::new(base_bytes.clone()).unwrap();
+
+        let offset1 = base_bytes.len();
+        let mut upd1 = String::new();
+        let p0_off = offset1 + upd1.len();
+        upd1.push_str(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [6 0 R] >>\nendobj\n",
+        );
+        let a1_off = offset1 + upd1.len();
+        upd1.push_str("6 0 obj\n<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] >>\nendobj\n");
+        let xref1_off = offset1 + upd1.len();
+        upd1.push_str(&format!(
+            "xref\n3 1\n{p0_off:010} 00000 n \n6 1\n{a1_off:010} 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref1_off}\n%%EOF\n"
+        ));
+        let ov1 = Pdf::with_update(&base, upd1.clone().into_bytes(), offset1).unwrap();
+        assert!(
+            ov1.xref()
+                .overlay_rewritten_base_objects(base.xref(), base_bytes.len())
+                .is_some()
+        );
+
+        let offset2 = offset1 + upd1.len();
+        let mut upd2 = String::new();
+        let p1_off = offset2 + upd2.len();
+        upd2.push_str(
+            "4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] >>\nendobj\n",
+        );
+        let a2_off = offset2 + upd2.len();
+        upd2.push_str("7 0 obj\n<< /Type /Annot /Subtype /Text /Rect [5 5 15 15] >>\nendobj\n");
+        let xref2_off = offset2 + upd2.len();
+        upd2.push_str(&format!(
+            "xref\n4 1\n{p1_off:010} 00000 n \n7 1\n{a2_off:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Prev {xref1_off} >>\nstartxref\n{xref2_off}\n%%EOF\n"
+        ));
+
+        // Offset inside the overlay's full byte span must be rejected.
+        assert!(Pdf::with_update(&ov1, upd2.clone().into_bytes(), offset1).is_err());
+
+        // Appending a second update onto an overlay must keep the first update.
+        let ov2 = Pdf::with_update(&ov1, upd2.into_bytes(), offset2).unwrap();
+        assert!(ov2.pages()[0].raw().contains_key(b"Annots"));
+        assert!(ov2.pages()[1].raw().contains_key(b"Annots"));
+        assert!(
+            ov2.xref()
+                .get::<crate::object::Dict<'_>>(ObjectIdentifier::new(6, 0))
+                .is_some()
+        );
+        assert!(
+            ov2.xref()
+                .get::<crate::object::Dict<'_>>(ObjectIdentifier::new(7, 0))
+                .is_some()
+        );
+    }
+
+    fn build_pdf_with_stale_unread_object() -> (Vec<u8>, usize, ObjectIdentifier) {
+        let objects: [&[u8]; 6] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>",
+            b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+            b"<< /Length 12 >>\nstream\n0 0 10 10 re\nendstream",
+            b"<< /Foo 42 >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        // Corrupt object 6's xref offset so reading it triggers lazy repair.
+        let stale_off = offsets[5] + 4;
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for (i, off) in offsets.into_iter().enumerate() {
+            let written = if i == 5 { stale_off } else { off };
+            out.extend_from_slice(format!("{written:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        (out, xref_pos, ObjectIdentifier::new(6, 0))
+    }
+
+    #[test]
+    fn with_update_overlay_repair_recovers_stale_base_object_like_full_open() {
+        let (base_bytes, prev_xref, stale_id) = build_pdf_with_stale_unread_object();
+        let base = Pdf::new(base_bytes.clone()).unwrap();
+        assert!(!base.xref().is_repaired());
+
+        let offset = base_bytes.len() + 16;
+        let mut upd = String::new();
+        let p0_off = offset + upd.len();
+        upd.push_str(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] >>\nendobj\n",
+        );
+        let a_off = offset + upd.len();
+        upd.push_str("7 0 obj\n<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] >>\nendobj\n");
+        let xref_off = offset + upd.len();
+        upd.push_str(&format!(
+            "xref\n3 1\n{p0_off:010} 00000 n \n7 1\n{a_off:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+        ));
+
+        let overlay = Pdf::with_update(&base, upd.clone().into_bytes(), offset).unwrap();
+        assert!(
+            overlay
+                .xref()
+                .overlay_rewritten_base_objects(base.xref(), base_bytes.len())
+                .is_some()
+        );
+
+        let mut combined = base_bytes.clone();
+        combined.resize(offset, b' ');
+        combined.extend_from_slice(upd.as_bytes());
+        let full = Pdf::new(combined).unwrap();
+
+        let from_full = full.xref().get::<crate::object::Dict<'_>>(stale_id);
+        let from_overlay = overlay.xref().get::<crate::object::Dict<'_>>(stale_id);
+        assert_eq!(
+            from_overlay.as_ref().and_then(|d| d.get::<i32>(b"Foo")),
+            Some(42)
+        );
+        assert_eq!(
+            from_full.as_ref().and_then(|d| d.get::<i32>(b"Foo")),
+            Some(42)
+        );
+        assert!(overlay.xref().is_repaired());
+        assert!(full.xref().is_repaired());
+        // Base must remain unrepaired when the overlay repairs.
+        assert!(!base.xref().is_repaired());
+        // Objects from the update remain readable after overlay repair.
+        assert!(
+            overlay
+                .xref()
+                .get::<crate::object::Dict<'_>>(ObjectIdentifier::new(7, 0))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn base_repair_does_not_mutate_overlay() {
+        let (base_bytes, prev_xref, stale_id) = build_pdf_with_stale_unread_object();
+        let base = Pdf::new(base_bytes.clone()).unwrap();
+
+        let offset = base_bytes.len();
+        let mut upd = String::new();
+        let p0_off = offset + upd.len();
+        upd.push_str(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] >>\nendobj\n",
+        );
+        let a_off = offset + upd.len();
+        upd.push_str("7 0 obj\n<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] >>\nendobj\n");
+        let xref_off = offset + upd.len();
+        upd.push_str(&format!(
+            "xref\n3 1\n{p0_off:010} 00000 n \n7 1\n{a_off:010} 00000 n \ntrailer\n<< /Size 8 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+        ));
+
+        let overlay = Pdf::with_update(&base, upd.into_bytes(), offset).unwrap();
+        let locs_before = overlay.xref().locations();
+        assert!(!overlay.xref().is_repaired());
+
+        // Trigger lazy repair on the base PDF.
+        assert_eq!(
+            base.xref()
+                .get::<crate::object::Dict<'_>>(stale_id)
+                .and_then(|d| d.get::<i32>(b"Foo")),
+            Some(42)
+        );
+        assert!(base.xref().is_repaired());
+
+        // The live overlay must not observe base's repair.
+        assert!(!overlay.xref().is_repaired());
+        assert_eq!(overlay.xref().locations(), locs_before);
+    }
+
+    fn build_chained_xref_pdf(sections: usize) -> (Vec<u8>, usize) {
+        let (mut bytes, mut prev_xref) = build_simple_pdf();
+        for _ in 1..sections {
+            let xref_off = bytes.len();
+            bytes.extend_from_slice(
+                format!(
+                    "xref\n0 0\ntrailer\n<< /Size 6 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            prev_xref = xref_off;
+        }
+        (bytes, prev_xref)
+    }
+
+    #[test]
+    fn with_update_counts_xref_depth_against_limit() {
+        for (sections, expect_base_repaired, expect_updated_repaired) in
+            [(255, false, false), (256, false, true), (257, true, true)]
+        {
+            let (base_bytes, prev_xref) = build_chained_xref_pdf(sections);
+            let base = Pdf::new(base_bytes.clone()).unwrap();
+            assert_eq!(
+                base.xref().is_repaired(),
+                expect_base_repaired,
+                "base sections={sections}"
+            );
+
+            let offset = base_bytes.len();
+            let mut upd = String::new();
+            let p0_off = offset + upd.len();
+            upd.push_str(
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [6 0 R] >>\nendobj\n",
+            );
+            let a_off = offset + upd.len();
+            upd.push_str("6 0 obj\n<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] >>\nendobj\n");
+            let xref_off = offset + upd.len();
+            upd.push_str(&format!(
+                "xref\n3 1\n{p0_off:010} 00000 n \n6 1\n{a_off:010} 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+            ));
+
+            let updated = Pdf::with_update(&base, upd.clone().into_bytes(), offset).unwrap();
+            let mut combined = base_bytes;
+            combined.extend_from_slice(upd.as_bytes());
+            let full = Pdf::new(combined).unwrap();
+
+            assert_eq!(
+                updated.xref().is_repaired(),
+                expect_updated_repaired,
+                "updated sections={sections}"
+            );
+            assert_eq!(
+                updated.xref().is_repaired(),
+                full.xref().is_repaired(),
+                "updated vs full sections={sections}"
+            );
+        }
     }
 }
