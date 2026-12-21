@@ -1,6 +1,6 @@
 //! Reading and querying the xref table of a PDF file.
 
-use crate::crypto::{DecryptionError, DecryptionTarget, Decryptor};
+use crate::crypto::{DecryptionError, DecryptionTarget, Decryptor, Secret};
 use crate::data::Data;
 use crate::metadata::Metadata;
 use crate::object::Name;
@@ -38,7 +38,7 @@ pub(crate) enum XRefError {
     Encryption(DecryptionError),
 }
 
-pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefError> {
+pub(crate) fn root_xref(data: PdfData, password: &Secret) -> Result<XRef, XRefError> {
     let mut xref_map = FxHashMap::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
     let trailer =
@@ -53,7 +53,7 @@ pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefErro
     )
 }
 
-pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
+pub(crate) fn fallback(data: PdfData, password: &Secret) -> Option<XRef> {
     let (xref_map, xref_input) = fallback_xref_map(&data, password);
 
     if let Some(xref_input) = xref_input {
@@ -63,7 +63,7 @@ pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
     }
 }
 
-fn fallback_xref_map<'a>(data: &'a PdfData, password: &[u8]) -> (XrefMap, Option<XRefInput<'a>>) {
+fn fallback_xref_map<'a>(data: &'a PdfData, password: &Secret) -> (XrefMap, Option<XRefInput<'a>>) {
     fallback_xref_map_inner(data, ReaderContext::dummy(), true, password)
 }
 
@@ -71,7 +71,7 @@ fn fallback_xref_map_inner<'a>(
     data: &'a PdfData,
     mut dummy_ctx: ReaderContext<'a>,
     recurse: bool,
-    password: &[u8],
+    password: &Secret,
 ) -> (XrefMap, Option<XRefInput<'a>>) {
     let mut xref_map = FxHashMap::default();
     let mut trailer_dicts = vec![];
@@ -260,10 +260,18 @@ impl XRef {
         xref_map: XrefMap,
         input: XRefInput<'_>,
         repaired: bool,
-        password: &[u8],
+        password: &Secret,
     ) -> Result<Self, XRefError> {
         // The trailer can only be resolved once the xref exists.
         let trailer_data = TrailerData::dummy();
+        let trailer = match input {
+            XRefInput::TrailerDictData(dict) => {
+                let start = (dict.as_ptr() as usize).wrapping_sub(data.as_ref().as_ptr() as usize);
+                let end = start.wrapping_add(dict.len());
+                (end <= data.as_ref().len() && start <= end).then_some(start..end)
+            }
+            XRefInput::RootRef(_) => None,
+        };
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
@@ -272,7 +280,8 @@ impl XRef {
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
             trailer_data,
-            password: password.to_vec(),
+            trailer,
+            password: password.clone(),
         })));
 
         // Read the trailer twice so the catalog can be in an encrypted object stream.
@@ -395,6 +404,55 @@ impl XRef {
         self.trailer_data().root_ref
     }
 
+    /// Whether the cross-reference data had to be rebuilt by scanning the
+    /// file, because the file's own was missing or broken.
+    pub fn is_repaired(&self) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.map.get().repaired,
+        }
+    }
+
+    /// The newest trailer dictionary, or `None` when the cross-reference
+    /// data was rebuilt without one.
+    pub fn trailer(&self) -> Option<Dict<'_>> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let data = r.data.get().as_ref().get(r.trailer.clone()?)?;
+        Reader::new(data).read_with_context::<Dict<'_>>(&ReaderContext::new(self, false))
+    }
+
+    /// Where each object the cross-reference data indexes is stored.
+    pub fn locations(&self) -> Vec<(ObjectIdentifier, ObjectLocation)> {
+        match &self.0 {
+            Inner::Dummy => Vec::new(),
+            Inner::Some(r) => r
+                .map
+                .get()
+                .xref_map
+                .iter()
+                .map(|(id, entry)| {
+                    let location = match *entry {
+                        EntryType::Normal(offset) => ObjectLocation::Offset(offset),
+                        EntryType::ObjStream(stream, index) => {
+                            ObjectLocation::InStream { stream, index }
+                        }
+                    };
+                    (*id, location)
+                })
+                .collect(),
+        }
+    }
+
+    /// The highest object number the cross-reference data indexes.
+    pub fn highest_object_number(&self) -> Option<u32> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.map.get().xref_map.keys().map(|id| id.obj_number).max(),
+        }
+    }
+
     /// Whether the PDF has optional content groups.
     pub fn has_optional_content_groups(&self) -> bool {
         match &self.0 {
@@ -463,6 +521,13 @@ impl XRef {
         locked.repaired = true;
     }
 
+    pub(crate) fn encryption(&self) -> Option<crate::crypto::Encryption> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.decryptor.clone().map(crate::crypto::Encryption),
+        }
+    }
+
     #[inline]
     pub(crate) fn needs_decryption(&self, ctx: &ReaderContext<'_>) -> bool {
         match &self.0 {
@@ -499,11 +564,34 @@ impl XRef {
         self.get_with(id, &ctx)
     }
 
+    /// Return the object with the given identifier, or `None` where the
+    /// cross-reference data doesn't lead to it, without rebuilding that data
+    /// the way [`XRef::get`] does then.
+    #[allow(private_bounds)]
+    pub fn get_unrepaired<'a, T>(&'a self, id: ObjectIdentifier) -> Option<T>
+    where
+        T: ObjectLike<'a>,
+    {
+        self.get_inner(id, &ReaderContext::new(self, false), false)
+    }
+
     #[allow(private_bounds)]
     pub(crate) fn get_with<'a, T>(
         &'a self,
         id: ObjectIdentifier,
         ctx: &ReaderContext<'a>,
+    ) -> Option<T>
+    where
+        T: ObjectLike<'a>,
+    {
+        self.get_inner(id, ctx, true)
+    }
+
+    fn get_inner<'a, T>(
+        &'a self,
+        id: ObjectIdentifier,
+        ctx: &ReaderContext<'a>,
+        may_repair: bool,
     ) -> Option<T>
     where
         T: ObjectLike<'a>,
@@ -540,7 +628,7 @@ impl XRef {
                     }
                 };
 
-                self.repair_and_get(id, caller_ctx, was_repaired)
+                self.repair_and_get(id, caller_ctx, was_repaired || !may_repair)
             }
             EntryType::ObjStream(obj_stram_gen_num, index) => {
                 let obj_stream_id = ObjectIdentifier::new(obj_stram_gen_num, 0);
@@ -564,7 +652,7 @@ impl XRef {
                     return object_stream.get(index, &ctx);
                 }
 
-                self.repair_and_get(id, caller_ctx, was_repaired)
+                self.repair_and_get(id, caller_ctx, was_repaired || !may_repair)
             }
         }
     }
@@ -602,6 +690,20 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.forward_tag(needle)?;
     finder.skip_white_spaces_and_comments();
     finder.read_without_context::<i32>()?.try_into().ok()
+}
+
+/// Where an object is stored, by the cross-reference data.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ObjectLocation {
+    /// At a byte offset of the file.
+    Offset(usize),
+    /// In an object stream.
+    InStream {
+        /// The object number of the object stream.
+        stream: u32,
+        /// The object's index in it.
+        index: u32,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -642,8 +744,10 @@ struct SomeRepr {
     metadata: Arc<Metadata>,
     decryptor: Option<Arc<Decryptor>>,
     has_ocgs: bool,
-    password: Vec<u8>,
+    password: Secret,
     trailer_data: TrailerData,
+    /// Where the newest trailer dictionary sits in the data.
+    trailer: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -959,7 +1063,10 @@ fn read_xref_table_trailer<'a>(
     reader.read_with_context::<Dict<'_>>(ctx)
 }
 
-fn get_decryptor(trailer_dict: &Dict<'_>, password: &[u8]) -> Result<Option<Decryptor>, XRefError> {
+fn get_decryptor(
+    trailer_dict: &Dict<'_>,
+    password: &Secret,
+) -> Result<Option<Decryptor>, XRefError> {
     let Some(encryption_dict) = trailer_dict.get::<Dict<'_>>(ENCRYPT) else {
         return Ok(None);
     };

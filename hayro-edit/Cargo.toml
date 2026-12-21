@@ -1,0 +1,24 @@
+[package]
+name = "hayro-edit"
+version = "0.1.0"
+description = "Non-destructive annotation edits for PDFs read with hayro, saved as incremental updates."
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+publish = false
+
+[dependencies]
+hayro-syntax = { workspace = true, features = ["std"] }
+kurbo = { workspace = true }
+getrandom = "0.3"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+hayro = { workspace = true }
+
+[lints]
+workspace = true

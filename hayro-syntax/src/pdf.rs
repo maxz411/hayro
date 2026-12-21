@@ -1,4 +1,5 @@
 use crate::PdfData;
+use crate::crypto::Secret;
 use crate::object::Object;
 use crate::page::Pages;
 use crate::page::cached::CachedPages;
@@ -6,7 +7,7 @@ use crate::reader::Reader;
 use crate::sync::Arc;
 use crate::xref::{XRef, XRefError, fallback, root_xref};
 
-pub use crate::crypto::DecryptionError;
+pub use crate::crypto::{DecryptionError, Encryption};
 use crate::metadata::Metadata;
 
 /// A PDF file.
@@ -56,8 +57,20 @@ impl Pdf {
         data: impl Into<PdfData>,
         password: &str,
     ) -> Result<Self, LoadPdfError> {
-        let data = data.into();
-        let password = password.as_bytes();
+        Self::open(data.into(), &Secret::password(password.as_bytes()))
+    }
+
+    /// Read a PDF file with the password another file was opened with, such
+    /// as the same file with an incremental update. When it is encrypted the
+    /// same way, the key is reused rather than derived from the password again.
+    pub fn new_with_encryption(
+        data: impl Into<PdfData>,
+        encryption: &Encryption,
+    ) -> Result<Self, LoadPdfError> {
+        Self::open(data.into(), &Secret::known(encryption))
+    }
+
+    fn open(data: PdfData, password: &Secret) -> Result<Self, LoadPdfError> {
         let version = find_version(data.as_ref()).unwrap_or(PdfVersion::Pdf10);
         let xref = match root_xref(data.clone(), password) {
             Ok(x) => x,
@@ -106,6 +119,11 @@ impl Pdf {
     /// Return the pages of the PDF file.
     pub fn pages(&self) -> &Pages<'_> {
         self.pages.get()
+    }
+
+    /// How the file is encrypted, when it is.
+    pub fn encryption(&self) -> Option<Encryption> {
+        self.xref.encryption()
     }
 
     /// Return the xref of the PDF file.

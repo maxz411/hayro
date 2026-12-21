@@ -88,6 +88,10 @@ pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device
         let run = GlyphRun {
             glyphs: &ctx.glyph_scratch,
             writing_mode,
+            stroked_or_clipped: !matches!(
+                render_mode,
+                TextRenderingMode::Fill | TextRenderingMode::Invisible
+            ),
         };
 
         let clip_path = if matches!(
