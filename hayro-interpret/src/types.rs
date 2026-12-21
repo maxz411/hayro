@@ -113,17 +113,22 @@ impl RasterImage<'_> {
     ) {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         {
-            let predecoded = if source_crop.is_none() {
-                self.predecoded
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take_if(|(dim, _)| *dim == target_dimension)
-                    .map(|(_, d)| d)
-            } else {
-                None
-            };
-            if let Some(decoded) = predecoded {
-                func(decoded.image, decoded.alpha, None);
+            let predecoded = self
+                .predecoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(dim, _)| *dim == target_dimension)
+                .map(|(_, d)| d);
+            if let Some(mut decoded) = predecoded {
+                let origin = source_crop.and_then(|crop| {
+                    crop_predecoded_image(
+                        &mut decoded,
+                        self.xobject.width(),
+                        self.xobject.height(),
+                        crop,
+                    )
+                });
+                func(decoded.image, decoded.alpha, origin);
                 return;
             }
         }
@@ -406,4 +411,57 @@ pub enum BlendMode {
     Color,
     /// Luminosity blend mode.
     Luminosity,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn crop_predecoded_image(
+    decoded: &mut crate::x_object::DecodedImage,
+    expected_w: u32,
+    expected_h: u32,
+    (x0, y0, cw, ch): (u32, u32, u32, u32),
+) -> Option<(u32, u32)> {
+    if decoded.alpha.is_some() || cw == 0 || ch == 0 {
+        return None;
+    }
+    let (scale_factors, width, height, channels, data) = match &mut decoded.image {
+        ImageData::Rgb(rgb) => (
+            rgb.scale_factors,
+            &mut rgb.width,
+            &mut rgb.height,
+            3_usize,
+            &mut rgb.data,
+        ),
+        ImageData::Luma(luma) => (
+            luma.scale_factors,
+            &mut luma.width,
+            &mut luma.height,
+            1_usize,
+            &mut luma.data,
+        ),
+    };
+    if scale_factors != (1.0, 1.0) || *width != expected_w || *height != expected_h {
+        return None;
+    }
+    let x1 = x0.checked_add(cw)?;
+    let y1 = y0.checked_add(ch)?;
+    if x1 > *width || y1 > *height {
+        return None;
+    }
+    let src_stride = (*width as usize).checked_mul(channels)?;
+    let dst_stride = (cw as usize).checked_mul(channels)?;
+    let x_off = (x0 as usize).checked_mul(channels)?;
+    let src_len = src_stride.checked_mul(*height as usize)?;
+    let dst_len = dst_stride.checked_mul(ch as usize)?;
+    if data.len() < src_len {
+        return None;
+    }
+    let mut cropped = Vec::with_capacity(dst_len);
+    for row in y0 as usize..y1 as usize {
+        let start = row * src_stride + x_off;
+        cropped.extend_from_slice(&data[start..start + dst_stride]);
+    }
+    *data = cropped;
+    *width = cw;
+    *height = ch;
+    Some((x0, y0))
 }

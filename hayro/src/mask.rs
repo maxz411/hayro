@@ -67,7 +67,7 @@ impl Renderer<'_> {
         let clipped = bbox.inflate(2.0, 2.0).expand().intersect(page_rect);
         let narrow = !clipped.is_zero_area() && clipped.width() * 2.0 < page_w;
 
-        if narrow && !self.has_soft_mask {
+        if self.incoming_unclipped && narrow && !self.has_soft_mask {
             let padded = clipped.inflate(1.0, 1.0);
             let clips_contain = self.clip_stack.iter().all(|clip| {
                 clip.is_some_and(|r| {

@@ -3,11 +3,10 @@
 //! Only used for large JPEGs (`>= 1M` pixels) that are downscaled by at least 3x (1/2 scale)
 //! or 6x (1/4 scale) in both dimensions; falls back to `zune-jpeg` for all other streams.
 
-use crate::object::Dict;
-use crate::object::dict::keys::COLOR_TRANSFORM;
 use crate::object::stream::{FilterResult, ImageColorSpace, ImageData, ImageDecodeParams};
 use alloc::borrow::Cow;
 use alloc::vec;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
 
 const FAST_BITS: u32 = 10;
 const FAST_SIZE: usize = 1 << FAST_BITS;
@@ -493,9 +492,10 @@ fn ycck_to_cmyk(y: u8, cb: u8, cr: u8, k: u8) -> [u8; 4] {
 
 pub(crate) fn decode(
     data: &[u8],
-    params: &Dict<'_>,
     image_params: &ImageDecodeParams,
     target_dimension: (u32, u32),
+    input_color_space: ColorSpace,
+    out_colorspace: ColorSpace,
 ) -> Option<FilterResult<'static>> {
     let (tw, th) = target_dimension;
     if tw == 0 || th == 0 || image_params.is_indexed {
@@ -515,8 +515,6 @@ pub(crate) fn decode(
     let mut num_comp = 0_usize;
     let mut comps = [CompSpec::default(); 4];
     let mut restart_interval = 0_u32;
-    let mut adobe_transform: Option<u8> = None;
-    let mut has_jfif = false;
 
     let mut pos = 2_usize;
     let scan_start: usize;
@@ -665,28 +663,6 @@ pub(crate) fn decode(
                 // Progressive / lossless / arithmetic / hierarchical -> fall back to zune-jpeg.
                 return None;
             }
-            0xE0 => {
-                let seg_len = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
-                let end = pos.checked_add(seg_len)?;
-                if end > data.len() || seg_len < 2 {
-                    return None;
-                }
-                if seg_len >= 7 && &data[pos + 2..pos + 7] == b"JFIF\0" {
-                    has_jfif = true;
-                }
-                pos = end;
-            }
-            0xEE => {
-                let seg_len = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
-                let end = pos.checked_add(seg_len)?;
-                if end > data.len() || seg_len < 2 {
-                    return None;
-                }
-                if seg_len >= 14 && &data[pos + 2..pos + 7] == b"Adobe" {
-                    adobe_transform = Some(data[pos + 13]);
-                }
-                pos = end;
-            }
             0xDA => {
                 // SOS
                 let seg_len = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
@@ -772,35 +748,14 @@ pub(crate) fn decode(
         }
     }
 
-    // Determine color transform matching `dct.rs` + `zune-jpeg` APP14/JFIF rules.
-    let color_transform_param = params.get::<u8>(COLOR_TRANSFORM);
-    let (out_cs, convert_ycbcr, convert_ycck) = match num_comp {
-        1 => (ImageColorSpace::Gray, false, false),
-        3 => {
-            let is_rgb = if let Some(t) = adobe_transform {
-                t == 0
-            } else if has_jfif {
-                false
-            } else {
-                // Component IDs 'R','G','B' (82,71,66) indicate RGB without APP14.
-                comps[0].id == b'R' && comps[1].id == b'G' && comps[2].id == b'B'
-            };
-            let do_ycbcr = !is_rgb && color_transform_param.is_none_or(|c| c == 1);
-            (ImageColorSpace::Rgb, do_ycbcr, false)
-        }
-        4 => {
-            let is_ycck = match adobe_transform {
-                Some(2) => true,
-                Some(0) => false,
-                _ => {
-                    if color_transform_param == Some(1) {
-                        return None;
-                    }
-                    false
-                }
-            };
-            (ImageColorSpace::Cmyk, false, is_ycck)
-        }
+    // Follow the exact colour-space decision made by `dct.rs` + `zune-jpeg`.
+    let (out_cs, convert_ycbcr, convert_ycck) = match (num_comp, input_color_space, out_colorspace)
+    {
+        (1, ColorSpace::Luma, ColorSpace::Luma) => (ImageColorSpace::Gray, false, false),
+        (3, ColorSpace::YCbCr, ColorSpace::RGB) => (ImageColorSpace::Rgb, true, false),
+        (3, _, ColorSpace::RGB | ColorSpace::YCbCr) => (ImageColorSpace::Rgb, false, false),
+        (4, _, ColorSpace::CMYK) => (ImageColorSpace::Cmyk, false, false),
+        (4, _, ColorSpace::YCCK) => (ImageColorSpace::Cmyk, false, true),
         _ => return None,
     };
 
@@ -1291,6 +1246,86 @@ mod tests {
         assert!(
             decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn jfif_rgb_component_ids_reduced_matches_full_decode() {
+        use crate::filter::dct;
+        use crate::object::Dict;
+        use crate::object::stream::ImageDecodeParams;
+        use alloc::vec::Vec;
+
+        // 1200x1200 (>= 1M px) baseline 3-component JPEG with JFIF APP0, no Adobe APP14,
+        // and component IDs 'R','G','B'. First MCU sets R=+4 (192), G=-4 (64), B=-4 (64).
+        let (width, height): (u16, u16) = (1200, 1200);
+        let mut jpeg = Vec::new();
+        // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xD8]);
+        // APP0 JFIF
+        jpeg.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        // DQT id 0, 8-bit: DC quant=128 so diff=+4 -> +512/8+128 = 192, diff=-4 -> 64.
+        jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00, 128]);
+        jpeg.extend_from_slice(&[1_u8; 63]);
+        // SOF0: 8-bit, 3 components with IDs 'R','G','B' and 1x1 sampling.
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 17, 8]);
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.extend_from_slice(&[3, b'R', 0x11, 0, b'G', 0x11, 0, b'B', 0x11, 0]);
+        // DHT DC table 0: `0` -> cat 0 (diff=0), `10` -> cat 3 (3 value bits).
+        jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 21, 0x00]);
+        jpeg.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+        // DHT AC table 0: `0` -> EOB (0x00).
+        jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+        jpeg.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // SOS: components 'R', 'G', 'B' using table 0.
+        jpeg.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 12, 3, b'R', 0x00, b'G', 0x00, b'B', 0x00, 0, 63, 0,
+        ]);
+
+        // Bitstream: MCU 0 has R: DC cat3 +4 (10_100) + EOB (0), G: cat3 -4 (10_011) + EOB (0),
+        // B: cat3 -4 (10_011) + EOB (0) = 18 bits = 101000_100110_100110 = 0xA2, 0x69, 0b10_000000.
+        // Remaining (150*150 - 1) MCUs are all DC=0 (`0`) + EOB (`0`) = 6 zero bits per MCU.
+        let total_mcus = (usize::from(width) / 8) * (usize::from(height) / 8);
+        let total_bits = 18 + (total_mcus - 1) * 6;
+        let total_bytes = total_bits.div_ceil(8);
+        let mut scan = vec![0_u8; total_bytes];
+        scan[0] = 0b1010_0010;
+        scan[1] = 0b0110_1001;
+        scan[2] = 0b1000_0000;
+        jpeg.extend_from_slice(&scan);
+        // EOI
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let dict = Dict::default();
+        let full_params = ImageDecodeParams {
+            is_indexed: false,
+            bpc: Some(8),
+            num_components: Some(3),
+            width: u32::from(width),
+            height: u32::from(height),
+            target_dimension: None,
+        };
+        let full = dct::decode(&jpeg, &dict, &full_params).expect("full decode succeeds");
+        let full_meta = full.image_data.as_ref().unwrap();
+        assert_eq!((full_meta.width, full_meta.height), (1200, 1200));
+
+        let reduced_params = ImageDecodeParams {
+            target_dimension: Some((200, 200)),
+            ..full_params
+        };
+        let reduced = dct::decode(&jpeg, &dict, &reduced_params).expect("reduced decode succeeds");
+        let red_meta = reduced.image_data.as_ref().unwrap();
+        assert_eq!((red_meta.width, red_meta.height), (300, 300));
+
+        assert_eq!(&full.data[0..3], &[192, 64, 64]);
+        assert_eq!(
+            &reduced.data[0..3],
+            &full.data[0..3],
+            "reduced path must match full decoder RGB colour space when JFIF + RGB component IDs are present"
         );
     }
 }

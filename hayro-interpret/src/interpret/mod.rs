@@ -1503,4 +1503,88 @@ mod tests {
         interpret_page(page, &mut ctx, &mut raster_dev);
         assert_eq!(raster_dev.saw_predecoded, 2, "opting-in device should receive predecoded images");
     }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn with_rgba_cropped_consumes_and_crops_predecoded_image() {
+        let header = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut img_obj = Vec::from(&header[..]);
+        for y in 0..256_u32 {
+            for x in 0..512_u32 {
+                img_obj.push(((x + y) & 0xFF) as u8);
+            }
+        }
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+            &img_obj,
+        ]);
+
+        struct CropPredecodedDevice {
+            consumed: usize,
+            checked_pixels: usize,
+        }
+        impl<'a> Device<'a> for CropPredecodedDevice {
+            fn predecode_images(&self) -> bool {
+                true
+            }
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    assert!(r.predecoded.lock().unwrap().is_some());
+                    r.with_rgba_cropped(
+                        |data, alpha, origin| {
+                            assert!(alpha.is_none());
+                            assert_eq!(origin, Some((10, 20)));
+                            assert_eq!((data.width(), data.height()), (32, 16));
+                            if let crate::ImageData::Luma(luma) = data {
+                                assert_eq!(luma.data[0], ((10 + 20) & 0xFF) as u8);
+                                assert_eq!(luma.data[32 + 1], ((11 + 21) & 0xFF) as u8);
+                                self.checked_pixels += 1;
+                            }
+                        },
+                        Some((512, 256)),
+                        Some((10, 20, 32, 16)),
+                    );
+                    if r.predecoded.lock().unwrap().is_none() {
+                        self.consumed += 1;
+                    }
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut dev = CropPredecodedDevice {
+            consumed: 0,
+            checked_pixels: 0,
+        };
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.consumed, 2, "predecoded slot must be consumed on cropped draw");
+        assert_eq!(dev.checked_pixels, 2);
+    }
 }

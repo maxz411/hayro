@@ -20,18 +20,6 @@ pub(crate) fn decode(
     // Some JPEGs have bogus oversized dimensions, so patch them from the image dictionary.
     let data = maybe_patch_jpeg_dimensions(data, image_params)?;
 
-    if !image_params.is_indexed
-        && u64::from(image_params.width) * u64::from(image_params.height) >= 1_000_000
-        && let Some((tw, th)) = image_params.target_dimension
-        && tw > 0
-        && th > 0
-        && image_params.width >= tw.saturating_mul(3)
-        && image_params.height >= th.saturating_mul(3)
-        && let Some(res) = super::dct_reduced::decode(&data, params, image_params, (tw, th))
-    {
-        return Some(res);
-    }
-
     let options = DecoderOptions::default()
         .set_max_width(u16::MAX as usize)
         .set_max_height(u16::MAX as usize);
@@ -66,6 +54,24 @@ pub(crate) fn decode(
     // In case image had APP14 marker, we might have to override the colorspace.
     if input_color_space == CMYK && decoder.info().unwrap().components == 3 {
         out_colorspace = ColorSpace::RGB;
+    }
+
+    if !image_params.is_indexed
+        && u64::from(image_params.width) * u64::from(image_params.height) >= 1_000_000
+        && let Some((tw, th)) = image_params.target_dimension
+        && tw > 0
+        && th > 0
+        && image_params.width >= tw.saturating_mul(3)
+        && image_params.height >= th.saturating_mul(3)
+        && let Some(res) = super::dct_reduced::decode(
+            &data,
+            image_params,
+            (tw, th),
+            input_color_space,
+            out_colorspace,
+        )
+    {
+        return Some(res);
     }
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
