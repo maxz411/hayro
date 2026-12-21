@@ -71,6 +71,7 @@ impl<'a> Deref for PositionedGlyph<'a> {
 pub struct GlyphRun<'run, 'a> {
     pub(crate) glyphs: &'run [PositionedGlyph<'a>],
     pub(crate) writing_mode: WritingMode,
+    pub(crate) stroked_or_clipped: bool,
 }
 
 impl<'run, 'a> GlyphRun<'run, 'a> {
@@ -82,6 +83,11 @@ impl<'run, 'a> GlyphRun<'run, 'a> {
     /// Return the writing mode of the font the run was shown with.
     pub fn writing_mode(&self) -> WritingMode {
         self.writing_mode
+    }
+
+    /// Return whether the text rendering mode strokes or clips the glyph outlines.
+    pub fn is_stroked_or_clipped(&self) -> bool {
+        self.stroked_or_clipped
     }
 }
 
