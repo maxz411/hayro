@@ -1,5 +1,7 @@
-use hayro_syntax::object::dict::keys::{BASE_STATE, D, OCGS, OCMD, OCPROPERTIES, OFF, ON, P, TYPE};
-use hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
+use hayro_syntax::object::dict::keys::{
+    BASE_STATE, D, OCGS, OCMD, OCPROPERTIES, OFF, ON, P, TYPE, VE,
+};
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
 use std::collections::HashSet;
 
 #[derive(Clone)]
@@ -90,7 +92,13 @@ impl OcgState {
             ocg_ids.push(ref_.into());
         }
 
-        let is_active = if ocg_ids.is_empty() {
+        let ve = ocmd
+            .get::<Array<'_>>(VE)
+            .and_then(|ve| self.evaluate_visibility_expression(&ve, 0));
+
+        let is_active = if let Some(ve) = ve {
+            ve
+        } else if ocg_ids.is_empty() {
             true
         } else {
             match policy {
@@ -123,6 +131,31 @@ impl OcgState {
 
     pub(crate) fn is_visible(&self) -> bool {
         self.visibility_stack.last().copied().unwrap_or(true)
+    }
+
+    fn evaluate_visibility_expression(&self, expression: &Array<'_>, depth: u8) -> Option<bool> {
+        if depth > 32 {
+            return None;
+        }
+
+        let mut items = expression.raw_iter();
+        let MaybeRef::NotRef(Object::Name(operator)) = items.next()? else {
+            return None;
+        };
+        let mut operands = items.map(|item| match item {
+            MaybeRef::Ref(ref_) => Some(!self.inactive_ocgs.contains(&ref_.into())),
+            MaybeRef::NotRef(Object::Array(nested)) => {
+                self.evaluate_visibility_expression(&nested, depth + 1)
+            }
+            MaybeRef::NotRef(_) => None,
+        });
+
+        match operator.as_ref() {
+            b"And" => operands.try_fold(true, |all, operand| Some(all && operand?)),
+            b"Or" => operands.try_fold(false, |any, operand| Some(any || operand?)),
+            b"Not" => operands.next()?.map(|operand| !operand),
+            _ => None,
+        }
     }
 }
 
