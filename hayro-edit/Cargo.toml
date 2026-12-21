@@ -12,6 +12,10 @@ publish = false
 [dependencies]
 hayro-syntax = { workspace = true, features = ["std"] }
 kurbo = { workspace = true }
+getrandom = "0.3"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 hayro = { workspace = true }

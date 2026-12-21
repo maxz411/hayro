@@ -73,35 +73,50 @@ pub(crate) fn num(v: f64) -> String {
     if s == "-0" { "0".into() } else { s.into() }
 }
 
-/// A text string: a literal string when it is printable ASCII, otherwise
+/// A text string's bytes: ASCII when it is printable ASCII, otherwise
 /// UTF-16BE with a byte order mark.
-pub(crate) fn text_string(s: &str) -> String {
-    if s.bytes()
-        .all(|b| (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t')
-    {
-        let mut out = String::with_capacity(s.len() + 2);
+pub(crate) fn text_bytes(s: &str) -> Vec<u8> {
+    if s.bytes().all(printable) {
+        s.as_bytes().to_vec()
+    } else {
+        [0xfe, 0xff]
+            .into_iter()
+            .chain(s.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect()
+    }
+}
+
+/// A string object: a literal string when it is printable ASCII, otherwise
+/// hexadecimal.
+pub(crate) fn string(bytes: &[u8]) -> String {
+    if bytes.iter().copied().all(printable) {
+        let mut out = String::with_capacity(bytes.len() + 2);
         out.push('(');
-        for c in s.chars() {
-            match c {
-                '(' | ')' | '\\' => {
+        for &b in bytes {
+            match b {
+                b'(' | b')' | b'\\' => {
                     out.push('\\');
-                    out.push(c);
+                    out.push(char::from(b));
                 }
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
+                b'\n' => out.push_str("\\n"),
+                b'\t' => out.push_str("\\t"),
+                b => out.push(char::from(b)),
             }
         }
         out.push(')');
         out
     } else {
-        let mut out = String::from("<FEFF");
-        for unit in s.encode_utf16() {
-            out.push_str(&format!("{unit:04X}"));
+        let mut out = String::from("<");
+        for b in bytes {
+            out.push_str(&format!("{b:02X}"));
         }
         out.push('>');
         out
     }
+}
+
+fn printable(b: u8) -> bool {
+    (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t'
 }
 
 /// Decode a text string: UTF-16BE or UTF-8 with a byte order mark, otherwise
@@ -137,7 +152,7 @@ fn pdf_doc_char(b: u8) -> char {
     }
 }
 
-/// A PDF date string in UTC for the given Unix time.
+/// The bytes of a PDF date string in UTC for the given Unix time.
 pub(crate) fn date(unix: i64) -> String {
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
@@ -152,7 +167,7 @@ pub(crate) fn date(unix: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!(
-        "(D:{year:04}{month:02}{day:02}{:02}{:02}{:02}Z)",
+        "D:{year:04}{month:02}{day:02}{:02}{:02}{:02}Z",
         secs / 3600,
         secs / 60 % 60,
         secs % 60
@@ -165,14 +180,14 @@ mod tests {
 
     #[test]
     fn dates() {
-        assert_eq!(date(0), "(D:19700101000000Z)");
-        assert_eq!(date(1_766_188_800), "(D:20251220000000Z)");
+        assert_eq!(date(0), "D:19700101000000Z");
+        assert_eq!(date(1_766_188_800), "D:20251220000000Z");
     }
 
     #[test]
     fn text_strings() {
-        assert_eq!(text_string("a (b)"), "(a \\(b\\))");
-        assert_eq!(text_string("é"), "<FEFF00E9>");
+        assert_eq!(string(&text_bytes("a (b)")), "(a \\(b\\))");
+        assert_eq!(string(&text_bytes("é")), "<FEFF00E9>");
         assert_eq!(decode_text(&[0xfe, 0xff, 0x00, 0xe9]), "é");
         assert_eq!(decode_text(b"\x8dhi\x8e"), "“hi”");
     }

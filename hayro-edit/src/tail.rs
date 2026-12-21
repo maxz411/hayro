@@ -4,6 +4,7 @@
 
 use crate::Error;
 use crate::syntax::dict_entries;
+use hayro_syntax::Pdf;
 use hayro_syntax::object::{Dict, ObjectIdentifier};
 use hayro_syntax::reader::{Reader, ReaderExt};
 
@@ -15,13 +16,15 @@ pub(crate) struct Tail {
     pub(crate) is_stream: bool,
     /// `/Size`.
     pub(crate) size: u32,
-    /// `/Root`, `/Info` and `/ID` as written.
+    /// `/Root`, `/Info`, `/ID` and `/Encrypt` as written.
     pub(crate) root: Vec<u8>,
     pub(crate) info: Option<Vec<u8>>,
     pub(crate) id: Option<Vec<u8>>,
+    pub(crate) encrypt: Option<Vec<u8>>,
 }
 
-pub(crate) fn read(data: &[u8]) -> Result<Tail, Error> {
+pub(crate) fn read(pdf: &Pdf) -> Result<Tail, Error> {
+    let data = pdf.data().as_ref();
     let startxref = last_startxref(data).ok_or(Error::Damaged)?;
     let mut r = Reader::new(data);
     r.jump(startxref);
@@ -50,11 +53,12 @@ pub(crate) fn read(data: &[u8]) -> Result<Tail, Error> {
         root: Vec::new(),
         info: None,
         id: None,
+        encrypt: None,
     };
     let mut is_xref_type = false;
     for entry in dict_entries(trailer.data()) {
         match entry.key.as_slice() {
-            b"Encrypt" => return Err(Error::Encrypted),
+            b"Encrypt" => tail.encrypt = Some(entry.value.to_vec()),
             b"Size" => tail.size = trailer.get::<u32>("Size").ok_or(Error::Damaged)?,
             b"Root" => tail.root = entry.value.to_vec(),
             b"Info" => tail.info = Some(entry.value.to_vec()),
@@ -65,6 +69,10 @@ pub(crate) fn read(data: &[u8]) -> Result<Tail, Error> {
     }
     if tail.root.is_empty() || tail.size == 0 || (is_stream && !is_xref_type) {
         return Err(Error::Damaged);
+    }
+    // The update is encrypted with what hayro opened the file with.
+    if tail.encrypt.is_some() != pdf.encryption().is_some() {
+        return Err(Error::Encrypted);
     }
     Ok(tail)
 }

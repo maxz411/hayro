@@ -207,9 +207,14 @@ pub enum Edit {
 }
 
 /// Whether `pdf` can take a layer: an update needs its trailer, so a file
-/// that is encrypted or only opened by repair can't.
+/// only opened by repair can't.
+///
+/// An encrypted file takes a layer like any other, encrypted the way its
+/// `/Encrypt` prescribes. Whether its permissions allow annotating
+/// ([`Encryption::permissions`](hayro_syntax::Encryption::permissions)) is
+/// for the caller to honour.
 pub fn check(pdf: &Pdf) -> Result<(), Error> {
-    tail::read(pdf.data().as_ref()).map(|_| ())
+    tail::read(pdf).map(|_| ())
 }
 
 /// A list of annotation edits over a PDF that is never modified.
@@ -253,7 +258,7 @@ impl Layer {
 /// Why a layer couldn't be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The file is encrypted.
+    /// The trailer names an encryption `hayro` didn't open the file with.
     Encrypted,
     /// The file has no usable trailer; `hayro` only opened it by repair.
     Damaged,
@@ -273,7 +278,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Encrypted => write!(f, "the PDF is encrypted"),
+            Self::Encrypted => write!(f, "the PDF's encryption can't be written"),
             Self::Damaged => write!(f, "the PDF is damaged and has no usable trailer"),
             Self::PageOutOfRange(page) => write!(f, "page {page} is out of range"),
             Self::NotOnPage { page, object } => write!(

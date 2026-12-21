@@ -6,7 +6,7 @@ use crate::reader::Reader;
 use crate::sync::Arc;
 use crate::xref::{XRef, XRefError, fallback, root_xref};
 
-pub use crate::crypto::DecryptionError;
+pub use crate::crypto::{DecryptionError, Encryption};
 use crate::metadata::Metadata;
 
 /// A PDF file.
@@ -106,6 +106,11 @@ impl Pdf {
     /// Return the pages of the PDF file.
     pub fn pages(&self) -> &Pages<'_> {
         self.pages.get()
+    }
+
+    /// How the file is encrypted, when it is.
+    pub fn encryption(&self) -> Option<Encryption> {
+        self.xref.encryption()
     }
 
     /// Return the xref of the PDF file.

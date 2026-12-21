@@ -463,6 +463,13 @@ impl XRef {
         locked.repaired = true;
     }
 
+    pub(crate) fn encryption(&self) -> Option<crate::crypto::Encryption> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.decryptor.clone().map(crate::crypto::Encryption),
+        }
+    }
+
     #[inline]
     pub(crate) fn needs_decryption(&self, ctx: &ReaderContext<'_>) -> bool {
         match &self.0 {

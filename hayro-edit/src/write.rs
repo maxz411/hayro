@@ -1,14 +1,14 @@
 //! Writing a layer as an incremental update.
 
 use crate::appearance::{self, Appearance};
-use crate::syntax::{RawEntry, array_items, date, dict_entries, num, text_string};
+use crate::syntax::{array_items, date, dict_entries, num, string, text_bytes};
 use crate::tail::{self, Tail};
 use crate::{Annotation, Edit, Error, Kind, Layer, flags};
 use core::fmt::Write;
-use hayro_syntax::Pdf;
-use hayro_syntax::object::{Array, Dict, ObjRef, ObjectIdentifier};
+use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::Page;
 use hayro_syntax::reader::{Reader, ReaderExt};
+use hayro_syntax::{Encryption, Pdf};
 use std::collections::BTreeMap;
 
 /// Keys of an annotation dictionary the model and the writer cover. A replaced
@@ -31,12 +31,16 @@ const MODELLED: &[&[u8]] = &[
 ];
 
 /// A page's `/Annots` while the layer is applied.
-struct PageAnnots {
+struct PageAnnots<'a> {
     /// Each entry as written, with its object if it is a reference.
     items: Vec<(Vec<u8>, Option<ObjectIdentifier>)>,
+    /// The array the entries come from, to copy direct ones.
+    array: Option<Array<'a>>,
 }
 
 struct Update {
+    /// How new strings and streams are encrypted, for an encrypted base.
+    crypt: Option<Encryption>,
     modified: Option<i64>,
     next: u32,
     objects: BTreeMap<ObjectIdentifier, Vec<u8>>,
@@ -48,13 +52,14 @@ pub(crate) fn update(
     offset: usize,
     modified: Option<i64>,
 ) -> Result<Vec<u8>, Error> {
-    let tail = tail::read(pdf.data().as_ref())?;
+    let tail = tail::read(pdf)?;
     let mut u = Update {
+        crypt: pdf.encryption(),
         modified,
         next: tail.size,
         objects: BTreeMap::new(),
     };
-    let mut pages: BTreeMap<usize, PageAnnots> = BTreeMap::new();
+    let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
 
     for edit in &layer.edits {
         let index = match edit {
@@ -81,7 +86,7 @@ pub(crate) fn update(
                 let id = u.alloc();
                 annots.items.push((reference(id), Some(id)));
                 let popup = (annotation.kind == Kind::Text).then(|| u.alloc());
-                u.annotation(id, annotation, page_id, popup, &[]);
+                u.annotation(id, annotation, page_id, popup, None);
                 if let Some(popup) = popup {
                     u.popup(popup, id, page_id, annotation);
                     annots.items.push((reference(popup), Some(popup)));
@@ -98,11 +103,7 @@ pub(crate) fn update(
                         page: index,
                         object: *object,
                     })?;
-                let foreign: Vec<_> = dict_entries(original.data())
-                    .into_iter()
-                    .filter(|e| !MODELLED.contains(&e.key.as_slice()))
-                    .collect();
-                u.annotation(*object, annotation, page_id, None, &foreign);
+                u.annotation(*object, annotation, page_id, None, Some(&original));
             }
             Edit::Remove { object, .. } => {
                 let at = position(*object)?;
@@ -130,11 +131,11 @@ pub(crate) fn update(
     Ok(u.finish(&tail, offset))
 }
 
-impl PageAnnots {
-    fn read(page: &Page<'_>) -> Self {
-        let items = page
-            .raw()
-            .get::<Array<'_>>("Annots")
+impl<'a> PageAnnots<'a> {
+    fn read(page: &Page<'a>) -> Self {
+        let array = page.raw().get::<Array<'a>>("Annots");
+        let items = array
+            .as_ref()
             .map(|a| {
                 array_items(a.data())
                     .into_iter()
@@ -147,7 +148,7 @@ impl PageAnnots {
                     .collect()
             })
             .unwrap_or_default();
-        Self { items }
+        Self { items, array }
     }
 }
 
@@ -158,24 +159,78 @@ impl Update {
         id
     }
 
-    /// Write an annotation dictionary over `foreign` entries it keeps.
+    /// A string of object `id`, encrypted when the base is.
+    fn string(&self, id: ObjectIdentifier, bytes: &[u8]) -> String {
+        match &self.crypt {
+            Some(crypt) => hex(&crypt.encrypt_string(id, bytes, iv())),
+            None => string(bytes),
+        }
+    }
+
+    /// A value copied from the base into object `id`. Its strings are written
+    /// again: in an encrypted base they were encrypted for the object they
+    /// came from, or not at all inside an object stream.
+    fn copy(
+        &self,
+        id: ObjectIdentifier,
+        raw: &[u8],
+        value: Option<&MaybeRef<Object<'_>>>,
+    ) -> String {
+        match value {
+            Some(MaybeRef::NotRef(Object::String(s))) => self.string(id, s.as_bytes()),
+            Some(MaybeRef::NotRef(Object::Dict(d))) => {
+                let mut out = String::from("<<");
+                self.entries(&mut out, id, d, |_| true);
+                out.push_str(">>");
+                out
+            }
+            Some(MaybeRef::NotRef(Object::Array(a))) => {
+                let items: Vec<_> = array_items(raw)
+                    .into_iter()
+                    .zip(a.raw_iter())
+                    .map(|(raw, value)| self.copy(id, raw, Some(&value)))
+                    .collect();
+                format!("[{}]", items.join(" "))
+            }
+            _ => String::from_utf8_lossy(raw).into_owned(),
+        }
+    }
+
+    /// Copy the entries of `dict` that `keep` accepts into object `id`, one
+    /// per line.
+    fn entries(
+        &self,
+        out: &mut String,
+        id: ObjectIdentifier,
+        dict: &Dict<'_>,
+        keep: impl Fn(&[u8]) -> bool,
+    ) {
+        for e in dict_entries(dict.data()) {
+            if keep(&e.key) {
+                out.push_str(&String::from_utf8_lossy(e.raw_key));
+                out.push(' ');
+                out.push_str(&self.copy(id, e.value, dict.get_raw::<Object<'_>>(&e.key).as_ref()));
+                out.push('\n');
+            }
+        }
+    }
+
+    /// Write an annotation dictionary over the entries of `original` the
+    /// model doesn't cover.
     fn annotation(
         &mut self,
         id: ObjectIdentifier,
         a: &Annotation,
         page: ObjectIdentifier,
         popup: Option<ObjectIdentifier>,
-        foreign: &[RawEntry<'_>],
+        original: Option<&Dict<'_>>,
     ) {
         let ap = self.alloc();
         self.appearance(ap, &appearance::draw(a));
 
         let mut d = String::from("<<\n");
-        for e in foreign {
-            d.push_str(&String::from_utf8_lossy(e.raw_key));
-            d.push(' ');
-            d.push_str(&String::from_utf8_lossy(e.value));
-            d.push('\n');
+        if let Some(original) = original {
+            self.entries(&mut d, id, original, |key| !MODELLED.contains(&key));
         }
         let r = appearance::rect(a);
         let [cr, cg, cb] = a.color.map(|v| num(f64::from(v.clamp(0.0, 1.0))));
@@ -188,10 +243,10 @@ impl Update {
             a.flags,
         );
         if let Some(name) = &a.name {
-            let _ = writeln!(d, "/NM {}", text_string(name));
+            let _ = writeln!(d, "/NM {}", self.string(id, &text_bytes(name)));
         }
         if let Some(m) = self.modified {
-            let _ = writeln!(d, "/M {}", date(m));
+            let _ = writeln!(d, "/M {}", self.string(id, date(m).as_bytes()));
         }
         let _ = writeln!(d, "/AP << /N {} >>", reference_str(ap));
         if a.kind.is_markup() {
@@ -218,7 +273,7 @@ impl Update {
             let _ = writeln!(d, "] /BS << /W {} >>", num(f64::from(a.width)));
         }
         if a.kind == Kind::Text || !a.contents.is_empty() {
-            let _ = writeln!(d, "/Contents {}", text_string(&a.contents));
+            let _ = writeln!(d, "/Contents {}", self.string(id, &text_bytes(&a.contents)));
         }
         if a.kind == Kind::Text && popup.is_some() {
             d.push_str("/Name /Note /Open false\n");
@@ -256,47 +311,58 @@ impl Update {
         } else {
             "<< >>"
         };
+        let content = match &self.crypt {
+            Some(crypt) => crypt.encrypt_stream(id, ap.content.as_bytes(), iv()),
+            None => ap.content.clone().into_bytes(),
+        };
         let mut d = format!(
             "<< /Type /XObject /Subtype /Form /BBox {} /Resources {resources} /Length {} >>\nstream\n",
             rect(ap.bbox),
-            ap.content.len(),
+            content.len(),
         )
         .into_bytes();
-        d.extend_from_slice(ap.content.as_bytes());
+        d.extend_from_slice(&content);
         d.extend_from_slice(b"\nendstream");
         self.objects.insert(id, d);
     }
 
     /// Write the page's new `/Annots`: over its indirect array, or as a new
     /// array the rewritten page points to.
-    fn annots(&mut self, page: &Page<'_>, annots: &PageAnnots) -> Result<(), Error> {
+    fn annots(&mut self, page: &Page<'_>, annots: &PageAnnots<'_>) -> Result<(), Error> {
+        let raw = page.raw();
+        let indirect = raw
+            .get_ref("Annots")
+            .filter(|_| annots.array.is_some())
+            .map(ObjectIdentifier::from);
+        let array_id = indirect.unwrap_or_else(|| self.alloc());
+
+        // A direct entry is found in the base by its bytes.
+        let direct: Vec<_> = annots.array.as_ref().map_or_else(Vec::new, |a| {
+            array_items(a.data())
+                .into_iter()
+                .zip(a.raw_iter())
+                .collect()
+        });
         let items: Vec<_> = annots
             .items
             .iter()
-            .map(|(raw, _)| String::from_utf8_lossy(raw).into_owned())
+            .map(|(bytes, id)| match id {
+                Some(_) => String::from_utf8_lossy(bytes).into_owned(),
+                None => {
+                    let value = direct.iter().find(|(r, _)| *r == bytes.as_slice());
+                    self.copy(array_id, bytes, value.map(|(_, v)| v))
+                }
+            })
             .collect();
-        let array = format!("[{}]", items.join(" ")).into_bytes();
-
-        let raw = page.raw();
-        if let Some(r) = raw.get_ref("Annots")
-            && raw.get::<Array<'_>>("Annots").is_some()
-        {
-            self.objects.insert(r.into(), array);
+        self.objects
+            .insert(array_id, format!("[{}]", items.join(" ")).into_bytes());
+        if indirect.is_some() {
             return Ok(());
         }
 
-        let array_id = self.alloc();
-        self.objects.insert(array_id, array);
         let page_id = raw.obj_id().ok_or(Error::Damaged)?;
         let mut d = String::from("<<\n");
-        for e in dict_entries(raw.data()) {
-            if e.key != b"Annots" {
-                d.push_str(&String::from_utf8_lossy(e.raw_key));
-                d.push(' ');
-                d.push_str(&String::from_utf8_lossy(e.value));
-                d.push('\n');
-            }
-        }
+        self.entries(&mut d, page_id, raw, |key| key != b"Annots");
         let _ = write!(d, "/Annots {}\n>>", reference_str(array_id));
         self.objects.insert(page_id, d.into_bytes());
         Ok(())
@@ -330,6 +396,9 @@ impl Update {
         }
         if let Some(id) = &tail.id {
             let _ = write!(trailer, " /ID {}", String::from_utf8_lossy(id));
+        }
+        if let Some(encrypt) = &tail.encrypt {
+            let _ = write!(trailer, " /Encrypt {}", String::from_utf8_lossy(encrypt));
         }
         let _ = write!(trailer, " /Prev {}", tail.startxref);
 
@@ -383,6 +452,23 @@ fn subsections(offsets: &[(ObjectIdentifier, usize)]) -> Vec<(u32, usize)> {
             _ => out.push((id.obj_number, 1)),
         }
     }
+    out
+}
+
+/// A fresh initialization vector for AES.
+fn iv() -> [u8; 16] {
+    let mut iv = [0; 16];
+    // Without a random source the vector stays zero, which still decrypts.
+    let _ = getrandom::fill(&mut iv);
+    iv
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::from("<");
+    for b in bytes {
+        let _ = write!(out, "{b:02X}");
+    }
+    out.push('>');
     out
 }
 
