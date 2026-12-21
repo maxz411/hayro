@@ -241,8 +241,9 @@ fn read_literal<'a>(r: &mut Reader<'a>) -> Option<StringInner<'a>> {
 
                     let str = core::str::from_utf8(&bytes).unwrap();
 
-                    if let Ok(num) = u8::from_str_radix(str, 8) {
-                        result.push(num);
+                    // High-order overflow is ignored.
+                    if let Ok(num) = u16::from_str_radix(str, 8) {
+                        result.push(num as u8);
                     }
                 } else {
                     match next {
