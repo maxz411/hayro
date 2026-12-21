@@ -3,7 +3,7 @@
 use crate::syntax::num;
 use crate::{Annotation, Kind};
 use core::fmt::Write;
-use kurbo::{Point, Rect};
+use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Point, Rect, Shape};
 
 /// A normal appearance: content drawn in default user space over `bbox`.
 pub(crate) struct Appearance {
@@ -62,18 +62,12 @@ pub(crate) fn draw(a: &Annotation) -> Appearance {
             c.push_str("f\n");
         }
         Kind::Underline | Kind::StrikeOut => {
-            let t = if a.kind == Kind::Underline {
-                0.84
-            } else {
-                0.58
-            };
             color(&mut c, a.color, "RG");
             for q in &a.quads {
-                let [tl, tr, bl, br] = *q;
-                let height = tl.midpoint(tr).distance(bl.midpoint(br));
-                let _ = writeln!(c, "{} w", num((0.07 * height).max(1.0)));
-                move_to(&mut c, tl.lerp(bl, t));
-                line_to(&mut c, tr.lerp(br, t));
+                let (line, width) = markup_line(a.kind, q);
+                let _ = writeln!(c, "{} w", num(width));
+                move_to(&mut c, line.p0);
+                line_to(&mut c, line.p1);
                 c.push_str("S\n");
             }
         }
@@ -81,7 +75,8 @@ pub(crate) fn draw(a: &Annotation) -> Appearance {
             color(&mut c, a.color, "RG");
             let _ = writeln!(c, "{} w 1 J 1 j", num(f64::from(a.width)));
             for stroke in &a.ink {
-                smooth_stroke(&mut c, stroke);
+                path(&mut c, &smooth_stroke(stroke));
+                c.push_str("S\n");
             }
         }
         Kind::Text => note(&mut c, bbox, a.color),
@@ -93,24 +88,111 @@ pub(crate) fn draw(a: &Annotation) -> Appearance {
     }
 }
 
+/// The line an underline or strike-out draws across a quad, and its width.
+fn markup_line(kind: Kind, [tl, tr, bl, br]: &[Point; 4]) -> (Line, f64) {
+    let t = if kind == Kind::Underline { 0.84 } else { 0.58 };
+    let height = tl.midpoint(*tr).distance(bl.midpoint(*br));
+    (
+        Line::new(tl.lerp(*bl, t), tr.lerp(*br, t)),
+        (0.07 * height).max(1.0),
+    )
+}
+
 /// Curve through the midpoints of consecutive samples, with each sample as
 /// the control point between them.
-fn smooth_stroke(c: &mut String, points: &[Point]) {
+fn smooth_stroke(points: &[Point]) -> BezPath {
+    let mut path = BezPath::new();
     match points {
         [] => {}
         // A dot: a zero-length line drawn with round caps.
         [p] => {
-            move_to(c, *p);
-            line_to(c, *p);
+            path.move_to(*p);
+            path.line_to(*p);
         }
         [first, .., last] => {
-            move_to(c, *first);
+            path.move_to(*first);
             let mut current = *first;
             for pair in points.windows(2).skip(1) {
                 let (control, end) = (pair[0], pair[0].midpoint(pair[1]));
                 // Quadratic to cubic.
-                let c1 = current.lerp(control, 2.0 / 3.0);
-                let c2 = end.lerp(control, 2.0 / 3.0);
+                path.curve_to(
+                    current.lerp(control, 2.0 / 3.0),
+                    end.lerp(control, 2.0 / 3.0),
+                    end,
+                );
+                current = end;
+            }
+            path.line_to(*last);
+        }
+    }
+    path
+}
+
+/// How far `p` is from what the appearance of `a` paints, in user space:
+/// zero on it, and infinite if it paints nothing.
+pub(crate) fn distance(a: &Annotation, p: Point) -> f64 {
+    let d = match a.kind {
+        Kind::Text => {
+            let r = a.rect.abs();
+            let nearest = Point::new(p.x.clamp(r.x0, r.x1), p.y.clamp(r.y0, r.y1));
+            p.distance(nearest)
+        }
+        Kind::Highlight => a
+            .quads
+            .iter()
+            .map(|&[tl, tr, bl, br]| {
+                let mut quad = BezPath::new();
+                quad.move_to(tl);
+                quad.line_to(tr);
+                quad.line_to(br);
+                quad.line_to(bl);
+                quad.close_path();
+                if quad.contains(p) {
+                    0.0
+                } else {
+                    to_path(&quad, p)
+                }
+            })
+            .fold(f64::INFINITY, f64::min),
+        Kind::Underline | Kind::StrikeOut => a
+            .quads
+            .iter()
+            .map(|q| {
+                let (line, width) = markup_line(a.kind, q);
+                to_segment(PathSeg::Line(line), p) - width / 2.0
+            })
+            .fold(f64::INFINITY, f64::min),
+        Kind::Ink => a
+            .ink
+            .iter()
+            .map(|stroke| to_path(&smooth_stroke(stroke), p) - f64::from(a.width.max(0.0)) / 2.0)
+            .fold(f64::INFINITY, f64::min),
+    };
+    d.max(0.0)
+}
+
+fn to_path(path: &BezPath, p: Point) -> f64 {
+    path.segments()
+        .map(|seg| to_segment(seg, p))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn to_segment(seg: PathSeg, p: Point) -> f64 {
+    let d = seg.nearest(p, 1e-3).distance_sq.sqrt();
+    // A zero-length segment, such as a dot, has no direction to project on.
+    if d.is_nan() {
+        seg.start().distance(p)
+    } else {
+        d
+    }
+}
+
+fn path(c: &mut String, path: &BezPath) {
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => move_to(c, p),
+            PathEl::LineTo(p) => line_to(c, p),
+            PathEl::CurveTo(c1, c2, end) => {
                 let _ = writeln!(
                     c,
                     "{} {} {} {} {} {} c",
@@ -121,12 +203,10 @@ fn smooth_stroke(c: &mut String, points: &[Point]) {
                     num(end.x),
                     num(end.y)
                 );
-                current = end;
             }
-            line_to(c, *last);
+            PathEl::QuadTo(..) | PathEl::ClosePath => unreachable!("strokes are cubics and lines"),
         }
     }
-    c.push_str("S\n");
 }
 
 /// A sticky note filling `r`, its top-right corner folded over.

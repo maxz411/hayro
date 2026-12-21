@@ -134,6 +134,14 @@ impl Annotation {
             name: None,
         }
     }
+
+    /// How far `point` (user space) is from what this annotation's appearance
+    /// paints: zero inside a highlight's quads or a note's rectangle, and the
+    /// distance to the stroke's edge for underline, strike-out and ink. Never
+    /// negative; infinite when there is nothing drawn.
+    pub fn distance(&self, point: Point) -> f64 {
+        appearance::distance(self, point)
+    }
 }
 
 /// Annotation flag bits (`/F`).
