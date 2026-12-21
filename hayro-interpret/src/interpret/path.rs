@@ -37,13 +37,11 @@ pub(crate) fn end_path<'a>(context: &mut Context<'a>, device: &mut impl Device<'
     }
 
     context.path_mut().truncate(0);
-    context.set_path_is_exact_zero_len(false);
 }
 
 pub(crate) fn close_path(context: &mut Context<'_>) {
     // Avoids artifacts (issue 157), though it causes odd lines in pdftc_900k_0907.
     if context.path().elements().last() != Some(&PathEl::ClosePath) && !context.path().is_empty() {
-        context.set_path_is_exact_zero_len(false);
         context.path_mut().close_path();
 
         *(context.last_point_mut()) = *context.sub_path_start();
@@ -106,15 +104,6 @@ pub(crate) fn stroke_path_impl<'a>(
     }
 
     let stroke_props = context.stroke_props().clone();
-
-    if path.is_none()
-        && context.path_is_exact_zero_len()
-        && stroke_props.line_cap == Cap::Butt
-        && stroke_props.dash_array.is_empty()
-    {
-        return;
-    }
-
     let props = context.draw_props(true);
 
     let path = path.unwrap_or(context.path());

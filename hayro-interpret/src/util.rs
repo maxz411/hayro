@@ -181,3 +181,39 @@ pub fn x_y_advances(transform: &kurbo::Affine) -> (kurbo::Vec2, kurbo::Vec2) {
         kurbo::Vec2::new(y_advance.x, y_advance.y),
     )
 }
+
+/// Compute the target pixel dimensions for image decoding from the image's
+/// device transform so predecoding and the decoder always use the same hint.
+pub fn image_decode_hint(
+    transform: &kurbo::Affine,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32)> {
+    let (x, y) = x_y_advances(transform);
+    let tw = (x.length() * f64::from(width)).ceil() as u32;
+    let th = (y.length() * f64::from(height)).ceil() as u32;
+    Some((tw, th))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_decode_hint;
+    use kurbo::Affine;
+
+    #[test]
+    fn image_decode_hint_matches_device_scale_even_when_upscaled() {
+        // Upscaled image still produces the exact target hint used by decoders
+        // (e.g. when a JPX codestream is larger than the PDF dictionary).
+        let up = Affine::scale(2.0);
+        assert_eq!(image_decode_hint(&up, 100, 50), Some((200, 100)));
+
+        // Transforms straddling the JPEG 3x reduced-decode cutoff yield distinct hints.
+        let just_below = Affine::scale(1.0 / 2.99);
+        let just_above = Affine::scale(1.0 / 3.01);
+        let h_below = image_decode_hint(&just_below, 900, 900).unwrap();
+        let h_above = image_decode_hint(&just_above, 900, 900).unwrap();
+        assert!(h_below.0 > 300);
+        assert!(h_above.0 <= 300);
+        assert_ne!(h_below, h_above);
+    }
+}

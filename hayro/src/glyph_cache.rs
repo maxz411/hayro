@@ -58,11 +58,7 @@ impl Renderer<'_> {
     ) -> Option<Option<Arc<CachedGlyph>>> {
         let [a, b, c, d, _, _] = transform.as_coeffs();
         let offset = f64::from(key.subpixel) / SUBPIXEL_STEPS;
-        let rasterized = rasterize(
-            outline,
-            Affine::new([a, b, c, d, offset, 0.0]),
-            &mut self.path_scratch,
-        )?;
+        let rasterized = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))?;
         let rasterized = rasterized.map(Arc::new);
         self.global
             .glyph_cache
@@ -82,7 +78,6 @@ impl Renderer<'_> {
             f64::from(x) + f64::from(cached.x),
             f64::from(y) + f64::from(cached.y),
         )));
-        self.last_solid_paint = None;
         self.ctx.set_paint(Image {
             image: ImageSource::Pixmap(cached.pixmap.clone()),
             sampler: ImageSampler {
@@ -104,25 +99,9 @@ pub(crate) fn glyph_tint(color: AlphaColor<Srgb>) -> Option<Tint> {
     })
 }
 
-fn rasterize(
-    outline: &BezPath,
-    transform: Affine,
-    scratch: &mut BezPath,
-) -> Option<Option<CachedGlyph>> {
-    scratch.truncate(0);
-    for &el in outline.elements() {
-        let transformed = match el {
-            PathEl::MoveTo(p) => PathEl::MoveTo(transform * p),
-            PathEl::LineTo(p) => PathEl::LineTo(transform * p),
-            PathEl::QuadTo(p1, p2) => PathEl::QuadTo(transform * p1, transform * p2),
-            PathEl::CurveTo(p1, p2, p3) => {
-                PathEl::CurveTo(transform * p1, transform * p2, transform * p3)
-            }
-            PathEl::ClosePath => PathEl::ClosePath,
-        };
-        scratch.push(transformed);
-    }
-    let bbox = scratch.bounding_box();
+fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>> {
+    let path = transform * outline.clone();
+    let bbox = path.bounding_box();
 
     if bbox.width() > MAX_CACHED_SIZE || bbox.height() > MAX_CACHED_SIZE {
         return None;
@@ -142,7 +121,7 @@ fn rasterize(
     let mut start = Point::ZERO;
     let mut last = Point::ZERO;
 
-    for el in scratch.elements() {
+    for el in path.elements() {
         match *el {
             PathEl::MoveTo(p) => {
                 if last != start {

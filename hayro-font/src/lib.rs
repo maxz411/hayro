@@ -26,7 +26,6 @@ use crate::type1::Type1Font;
 use crate::util::{CacheKey, hash128};
 use bitflags::bitflags;
 use hayro_cmap::{BfString, CMap, CMapName, CharacterCollection};
-use hayro_syntax::Filter;
 use hayro_syntax::object::Name;
 use hayro_syntax::object::dict::keys::SUBTYPE;
 use hayro_syntax::object::dict::keys::*;
@@ -36,12 +35,11 @@ use outline::OutlineFont;
 use program::FontProgram;
 use rustc_hash::FxHashMap;
 use skrifa::ScalerFont;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 mod cid;
 mod generated;
@@ -593,7 +591,7 @@ impl ProgramLoader<'_> {
 
         self.get_or_insert_with(key, || {
             let (data, index) = (self.font_resolver)(query)?;
-            FontProgram::new_resolved(data, index)
+            FontProgram::new(data, index)
         })
     }
 
@@ -757,164 +755,18 @@ pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
         .flatten()
 }
 
-type PredefinedCMapCache = RwLock<FxHashMap<(usize, usize), Arc<CMap>>>;
-static PREDEFINED_CMAP_CACHE: OnceLock<PredefinedCMapCache> = OnceLock::new();
-
-pub(crate) fn cached_predefined_cmap(
-    data: &'static [u8],
-    cmap_resolver: &CMapResolverFn,
-) -> Option<Arc<CMap>> {
-    let key = (data.as_ptr() as usize, data.len());
-    let cache = PREDEFINED_CMAP_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
-
-    if let Ok(map) = cache.read()
-        && let Some(cmap) = map.get(&key)
-    {
-        return Some(Arc::clone(cmap));
+pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
+    if let Some(stream) = dict.get::<Stream<'_>>(TO_UNICODE) {
+        let data = stream.decoded_data().ok()?;
+        let resolver = cmap_resolver.clone();
+        return CMap::parse(&data, move |n| (resolver)(n));
     }
 
-    let used_resolver = Arc::new(AtomicBool::new(false));
-    let used_flag = Arc::clone(&used_resolver);
+    // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
+    let name = dict.get::<Name<'_>>(TO_UNICODE)?;
+    let data = (cmap_resolver)(CMapName::from_bytes(name.as_ref()))?;
     let resolver = cmap_resolver.clone();
-    let parsed = CMap::parse(data, move |n| {
-        used_flag.store(true, Ordering::Relaxed);
-        (resolver)(n)
-    })
-    .map(Arc::new);
-
-    // Cache only self-contained CMaps whose parse did not depend on `cmap_resolver`.
-    if let Some(ref cmap) = parsed
-        && !used_resolver.load(Ordering::Relaxed)
-        && let Ok(mut map) = cache.write()
-        && map.len() < 256
-    {
-        map.insert(key, Arc::clone(cmap));
-    }
-
-    parsed
-}
-
-#[derive(Clone)]
-enum ToUnicodeSource {
-    None,
-    Decoded(Vec<u8>),
-    Flate(Vec<u8>),
-    Predefined(&'static [u8]),
-}
-
-impl Debug for ToUnicodeSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ToUnicodeSource(..)")
-    }
-}
-
-pub(crate) struct LazyToUnicode {
-    primary: ToUnicodeSource,
-    ucs2_fallback: Option<&'static [u8]>,
-    cmap_resolver: Option<CMapResolverFn>,
-    parsed: OnceCell<Option<(Arc<CMap>, bool)>>,
-}
-
-impl Debug for LazyToUnicode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LazyToUnicode(..)")
-    }
-}
-
-impl LazyToUnicode {
-    pub(crate) fn empty() -> Self {
-        Self {
-            primary: ToUnicodeSource::None,
-            ucs2_fallback: None,
-            cmap_resolver: None,
-            parsed: OnceCell::from(None),
-        }
-    }
-
-    pub(crate) fn new(
-        dict: &Dict<'_>,
-        cmap_resolver: &CMapResolverFn,
-        ucs2_fallback: Option<&'static [u8]>,
-    ) -> Self {
-        let primary = if let Some(stream) = dict.get::<Stream<'_>>(TO_UNICODE) {
-            let sdict = stream.dict();
-            let has_external = matches!(
-                sdict.get::<hayro_syntax::object::Object<'_>>(F),
-                Some(
-                    hayro_syntax::object::Object::String(_) | hayro_syntax::object::Object::Dict(_)
-                )
-            );
-            if has_external {
-                ToUnicodeSource::None
-            } else {
-                let filters = stream.filters();
-                if filters.is_empty() {
-                    ToUnicodeSource::Decoded(stream.raw_data().into_owned())
-                } else if filters.as_slice() == [Filter::FlateDecode]
-                    && !sdict.contains_key(DP)
-                    && !sdict.contains_key(DECODE_PARMS)
-                {
-                    ToUnicodeSource::Flate(stream.raw_data().into_owned())
-                } else {
-                    match stream.decoded_data().ok() {
-                        Some(d) => ToUnicodeSource::Decoded(d.into_owned()),
-                        None => ToUnicodeSource::None,
-                    }
-                }
-            }
-        } else if let Some(name) = dict.get::<Name<'_>>(TO_UNICODE)
-            && let Some(data) = (cmap_resolver)(CMapName::from_bytes(name.as_ref()))
-        {
-            // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
-            ToUnicodeSource::Predefined(data)
-        } else {
-            ToUnicodeSource::None
-        };
-
-        if matches!(primary, ToUnicodeSource::None) && ucs2_fallback.is_none() {
-            return Self::empty();
-        }
-
-        Self {
-            primary,
-            ucs2_fallback,
-            cmap_resolver: Some(cmap_resolver.clone()),
-            parsed: OnceCell::new(),
-        }
-    }
-
-    pub(crate) fn get(&self) -> Option<&CMap> {
-        self.get_with_kind().map(|(cmap, _)| cmap)
-    }
-
-    pub(crate) fn get_with_kind(&self) -> Option<(&CMap, bool)> {
-        self.parsed
-            .get_or_init(|| {
-                let resolver = self.cmap_resolver.as_ref()?;
-                let primary = match &self.primary {
-                    ToUnicodeSource::None => None,
-                    ToUnicodeSource::Decoded(data) => {
-                        let r = resolver.clone();
-                        CMap::parse(data, move |n| (r)(n)).map(Arc::new)
-                    }
-                    ToUnicodeSource::Flate(raw) => {
-                        let data = hayro_syntax::decode_flate(raw)?;
-                        let r = resolver.clone();
-                        CMap::parse(&data, move |n| (r)(n)).map(Arc::new)
-                    }
-                    ToUnicodeSource::Predefined(data) => cached_predefined_cmap(data, resolver),
-                };
-
-                if let Some(cmap) = primary {
-                    return Some((cmap, false));
-                }
-
-                let ucs2 = self.ucs2_fallback?;
-                cached_predefined_cmap(ucs2, resolver).map(|cmap| (cmap, true))
-            })
-            .as_ref()
-            .map(|(cmap, is_cid_indexed)| (cmap.as_ref(), *is_cid_indexed))
-    }
+    CMap::parse(data, move |n| (resolver)(n))
 }
 
 pub(crate) fn normalized_glyph_name(mut name: &str) -> &str {
@@ -954,28 +806,6 @@ mod tests {
         );
         assert_eq!(map("foo"), None);
         assert_eq!(map(".notdef"), None);
-    }
-
-    #[test]
-    fn cached_predefined_cmap_does_not_cache_usecmap_results() {
-        use super::{CMapResolverFn, cached_predefined_cmap};
-        use std::sync::Arc;
-
-        static CHILD: &[u8] = b"/Parent usecmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n";
-        static PARENT_A: &[u8] =
-            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<01> <0041>\nendbfchar\n";
-        static PARENT_B: &[u8] =
-            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<01> <0042>\nendbfchar\n";
-
-        let none_resolver: CMapResolverFn = Arc::new(|_| None);
-        let res_a: CMapResolverFn = Arc::new(|_| Some(PARENT_A));
-        let res_b: CMapResolverFn = Arc::new(|_| Some(PARENT_B));
-
-        assert!(cached_predefined_cmap(CHILD, &none_resolver).is_none());
-        let cmap_a = cached_predefined_cmap(CHILD, &res_a).expect("parent A should resolve");
-        let cmap_b = cached_predefined_cmap(CHILD, &res_b).expect("parent B should resolve");
-        assert_eq!(cmap_a.lookup_bf_string(1), Some(BfString::Char('A')));
-        assert_eq!(cmap_b.lookup_bf_string(1), Some(BfString::Char('B')));
     }
 
     #[test]

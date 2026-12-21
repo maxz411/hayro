@@ -1,34 +1,31 @@
 use hayro_syntax::object::dict::keys::{BASE_STATE, D, OCGS, OCMD, OCPROPERTIES, OFF, ON, P, TYPE};
 use hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
-use rustc_hash::FxHashSet;
-use std::sync::Arc;
+use std::collections::HashSet;
 
 #[derive(Clone)]
 pub(crate) struct OcgState {
-    inactive_ocgs: Option<Arc<FxHashSet<ObjectIdentifier>>>,
+    inactive_ocgs: HashSet<ObjectIdentifier>,
     visibility_stack: Vec<bool>,
 }
 
 impl OcgState {
     fn dummy() -> Self {
         Self {
-            inactive_ocgs: None,
+            inactive_ocgs: HashSet::default(),
             visibility_stack: vec![],
         }
     }
 
-    pub(crate) fn from_inactive(inactive: Option<Arc<FxHashSet<ObjectIdentifier>>>) -> Self {
-        Self {
-            inactive_ocgs: inactive,
-            visibility_stack: Vec::new(),
-        }
-    }
+    pub(crate) fn from_catalog(catalog: &Dict<'_>) -> Self {
+        let Some(oc_properties) = catalog.get::<Dict<'_>>(OCPROPERTIES) else {
+            return Self::dummy();
+        };
 
-    pub(crate) fn parse_inactive(catalog: &Dict<'_>) -> Option<Arc<FxHashSet<ObjectIdentifier>>> {
-        let oc_properties = catalog.get::<Dict<'_>>(OCPROPERTIES)?;
-        let config = oc_properties.get::<Dict<'_>>(D)?;
+        let Some(config) = oc_properties.get::<Dict<'_>>(D) else {
+            return Self::dummy();
+        };
 
-        let mut inactive = FxHashSet::default();
+        let mut inactive = HashSet::new();
 
         let base_state = config
             .get::<Name<'_>>(BASE_STATE)
@@ -63,21 +60,14 @@ impl OcgState {
         read_ocg_array(ON, true);
         read_ocg_array(OFF, false);
 
-        if inactive.is_empty() {
-            None
-        } else {
-            Some(Arc::new(inactive))
+        Self {
+            inactive_ocgs: inactive,
+            visibility_stack: Vec::new(),
         }
     }
 
-    fn is_inactive(&self, id: &ObjectIdentifier) -> bool {
-        self.inactive_ocgs
-            .as_ref()
-            .is_some_and(|set| set.contains(id))
-    }
-
     pub(crate) fn begin_single_oc(&mut self, ocg_id: ObjectIdentifier) {
-        let is_active = !self.is_inactive(&ocg_id);
+        let is_active = !self.inactive_ocgs.contains(&ocg_id);
         let visible = self.is_visible() && is_active;
         self.visibility_stack.push(visible);
     }
@@ -104,10 +94,10 @@ impl OcgState {
             true
         } else {
             match policy {
-                OcmdPolicy::AllOn => ocg_ids.iter().all(|id| !self.is_inactive(id)),
-                OcmdPolicy::AnyOn => ocg_ids.iter().any(|id| !self.is_inactive(id)),
-                OcmdPolicy::AnyOff => ocg_ids.iter().any(|id| self.is_inactive(id)),
-                OcmdPolicy::AllOff => ocg_ids.iter().all(|id| self.is_inactive(id)),
+                OcmdPolicy::AllOn => ocg_ids.iter().all(|id| !self.inactive_ocgs.contains(id)),
+                OcmdPolicy::AnyOn => ocg_ids.iter().any(|id| !self.inactive_ocgs.contains(id)),
+                OcmdPolicy::AnyOff => ocg_ids.iter().any(|id| self.inactive_ocgs.contains(id)),
+                OcmdPolicy::AllOff => ocg_ids.iter().all(|id| self.inactive_ocgs.contains(id)),
             }
         };
 

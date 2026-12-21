@@ -14,64 +14,16 @@ use skrifa::{
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 
 mod pen;
 
 use pen::OutlinePath;
 
-struct ResolvedEntry {
-    ptr: usize,
-    len: usize,
-    index: u32,
-    // Keep the backing allocation alive so `ptr` cannot be reused while cached.
-    _data: FontData,
-    program: FontProgram,
-}
-
-static RESOLVED_PROGRAM_CACHE: OnceLock<RwLock<Vec<ResolvedEntry>>> = OnceLock::new();
-
 #[derive(Clone)]
 pub(crate) struct FontProgram(Arc<Inner>);
 
 impl FontProgram {
-    pub(crate) fn new_resolved(data: FontData, index: u32) -> Option<Self> {
-        let slice = data.as_ref().as_ref();
-        let ptr = slice.as_ptr() as usize;
-        let len = slice.len();
-        let cache = RESOLVED_PROGRAM_CACHE.get_or_init(|| RwLock::new(Vec::new()));
-
-        if let Ok(entries) = cache.read()
-            && let Some(entry) = entries
-                .iter()
-                .find(|e| e.ptr == ptr && e.len == len && e.index == index)
-        {
-            return Some(entry.program.clone());
-        }
-
-        let program = Self::new(data.clone(), index)?;
-
-        if let Ok(mut entries) = cache.write()
-            && !entries
-                .iter()
-                .any(|e| e.ptr == ptr && e.len == len && e.index == index)
-            {
-                const MAX_RESOLVED_ENTRIES: usize = 64;
-                if entries.len() >= MAX_RESOLVED_ENTRIES {
-                    entries.remove(0);
-                }
-                entries.push(ResolvedEntry {
-                    ptr,
-                    len,
-                    index,
-                    _data: data,
-                    program: program.clone(),
-                });
-            }
-
-        Some(program)
-    }
-
     pub(crate) fn new(data: FontData, index: u32) -> Option<Self> {
         let mut font = Font::new(data.clone(), index)?;
 

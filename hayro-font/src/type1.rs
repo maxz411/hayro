@@ -3,23 +3,23 @@ use crate::program::FontProgram;
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
 use crate::true_type::{Width, read_encoding, read_widths};
 use crate::{
-    Encoding, FallbackFontQuery, LazyToUnicode, glyph_name_to_unicode, normalized_glyph_name,
+    Encoding, FallbackFontQuery, glyph_name_to_unicode, normalized_glyph_name, read_to_unicode,
 };
 use crate::{FontLoader, ProgramLoader};
-use hayro_cmap::BfString;
+use hayro_cmap::{BfString, CMap};
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::{FONT_DESC, FONT_FILE, FONT_FILE3};
 use rustc_hash::FxHashMap;
 
 #[derive(Debug)]
-pub(crate) struct Type1Font(Kind, LazyToUnicode);
+pub(crate) struct Type1Font(Kind, Option<CMap>);
 
 impl Type1Font {
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
-        let to_unicode = LazyToUnicode::new(dict, loader.cmap_resolver, None);
+        let to_unicode = read_to_unicode(dict, loader.cmap_resolver);
 
-        let fallback = |to_unicode| {
+        let fallback = || {
             // TODO: Actually use fallback fonts
             let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
             let fallback_query = FallbackFontQuery::new(dict, &descriptor);
@@ -32,18 +32,18 @@ impl Type1Font {
                     true,
                     &loader.programs,
                 )?),
-                to_unicode,
+                to_unicode.clone(),
             ))
         };
 
         let inner = if let Some(embedded) = EmbeddedKind::new(dict, loader) {
             Self(Kind::Embedded(embedded), to_unicode)
         } else if has_font_file(dict) {
-            return fallback(to_unicode);
+            return fallback();
         } else if let Some(standard) = StandardKind::new(dict, &loader.programs) {
             Self(Kind::Standard(standard), to_unicode)
         } else {
-            return fallback(to_unicode);
+            return fallback();
         };
 
         Some(inner)
@@ -53,7 +53,7 @@ impl Type1Font {
         let dict = Dict::default();
         let standard = StandardKind::new_with_standard(&dict, font, true, loader)?;
 
-        Some(Self(Kind::Standard(standard), LazyToUnicode::empty()))
+        Some(Self(Kind::Standard(standard), None))
     }
 
     pub(crate) fn map_code(&self, code: u8) -> GlyphId {
@@ -89,7 +89,7 @@ impl Type1Font {
     }
 
     pub(crate) fn char_code_to_unicode(&self, char_code: u32) -> Option<BfString> {
-        if let Some(to_unicode) = self.1.get()
+        if let Some(to_unicode) = &self.1
             && let Some(c) = to_unicode.lookup_bf_string(char_code)
         {
             // Some PDFs wrongly map codes to U+0000 in `ToUnicode`.

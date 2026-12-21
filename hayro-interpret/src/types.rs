@@ -56,11 +56,6 @@ impl<'a, 'b> StencilImage<'a, 'b> {
     pub fn height(&self) -> u32 {
         self.image_xobject.height()
     }
-
-    #[doc(hidden)]
-    pub fn paint(&self) -> &Paint<'a> {
-        &self.paint
-    }
 }
 
 impl CacheKey for StencilImage<'_, '_> {
@@ -69,12 +64,14 @@ impl CacheKey for StencilImage<'_, '_> {
     }
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+type PredecodedSlot = Option<(Option<(u32, u32)>, crate::x_object::DecodedImage)>;
+
 /// A raster image.
 pub struct RasterImage<'a> {
     pub(crate) xobject: ImageXObject<'a>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    pub(crate) predecoded:
-        std::sync::Mutex<Option<((u32, u32), crate::x_object::DecodedImage)>>,
+    pub(crate) predecoded: std::sync::Mutex<PredecodedSlot>,
 }
 
 const _: fn() = || {
@@ -91,13 +88,12 @@ impl RasterImage<'_> {
     ) {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         {
-            let predecoded = target_dimension.and_then(|td| {
-                self.predecoded
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take_if(|(dim, _)| *dim == td)
-                    .map(|(_, d)| d)
-            });
+            let predecoded = self
+                .predecoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(dim, _)| *dim == target_dimension)
+                .map(|(_, d)| d);
             if let Some(decoded) = predecoded {
                 func(decoded.image, decoded.alpha);
                 return;
@@ -118,13 +114,11 @@ impl RasterImage<'_> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         {
             let predecoded = if source_crop.is_none() {
-                target_dimension.and_then(|td| {
-                    self.predecoded
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take_if(|(dim, _)| *dim == td)
-                        .map(|(_, d)| d)
-                })
+                self.predecoded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_if(|(dim, _)| *dim == target_dimension)
+                    .map(|(_, d)| d)
             } else {
                 None
             };
@@ -159,11 +153,6 @@ impl RasterImage<'_> {
     #[doc(hidden)]
     pub fn height(&self) -> u32 {
         self.xobject.height()
-    }
-
-    #[doc(hidden)]
-    pub fn has_transfer_function(&self) -> bool {
-        self.xobject.transfer_function.is_some()
     }
 }
 

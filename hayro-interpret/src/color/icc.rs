@@ -9,7 +9,6 @@ use std::sync::{Arc, OnceLock};
 struct ICCColorRepr {
     number_components: usize,
     is_srgb: bool,
-    is_identity_luma: bool,
     is_lab: bool,
     src_profile: Option<ColorProfile>,
     src_layout: Layout,
@@ -80,14 +79,6 @@ impl ICCProfile {
         } else {
             None
         };
-        let is_identity_luma = transform_in_place_luma_u8
-            .as_ref()
-            .is_some_and(|exec| is_identity_luma_transform(exec.as_ref()));
-        let transform_in_place_luma_u8 = if is_identity_luma {
-            None
-        } else {
-            transform_in_place_luma_u8
-        };
         let (src_profile, transform_u8) = if transform_in_place_u8.is_some() {
             (Some(src_profile), OnceLock::new())
         } else {
@@ -105,7 +96,6 @@ impl ICCProfile {
         Some(Self(Arc::new(ICCColorRepr {
             number_components,
             is_srgb,
-            is_identity_luma,
             is_lab,
             src_profile,
             src_layout,
@@ -201,10 +191,6 @@ impl ToLuma for ICCProfile {
             return None;
         }
 
-        if self.0.is_identity_luma {
-            return Some(());
-        }
-
         let exec = self.0.transform_in_place_luma_u8.as_ref()?;
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         if input.len() >= 65_536 {
@@ -217,12 +203,4 @@ impl ToLuma for ICCProfile {
 
         Some(())
     }
-}
-
-fn is_identity_luma_transform(exec: &(dyn InPlaceTransformExecutor<u8> + Send + Sync)) -> bool {
-    let mut probe: [u8; 256] = core::array::from_fn(|i| i as u8);
-    if exec.transform(&mut probe).is_err() {
-        return false;
-    }
-    probe.iter().enumerate().all(|(i, &v)| v == i as u8)
 }

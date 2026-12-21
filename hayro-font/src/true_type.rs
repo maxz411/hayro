@@ -4,10 +4,10 @@ use crate::generated::{glyph_names, mac_os_roman, mac_roman, standard};
 use crate::program::{CmapPlatform, CmapSubtable, FontProgram, ProgramKind};
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
 use crate::{
-    Encoding, FallbackFontQuery, FontFlags, LazyToUnicode, glyph_name_to_unicode,
+    Encoding, FallbackFontQuery, FontFlags, glyph_name_to_unicode, read_to_unicode,
     strip_subset_prefix, unicode_from_name,
 };
-use hayro_cmap::BfString;
+use hayro_cmap::{BfString, CMap};
 use hayro_syntax::object::Array;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
@@ -21,12 +21,12 @@ use std::ops::Deref;
 #[derive(Debug)]
 pub(crate) struct TrueTypeFont {
     kind: Kind,
-    to_unicode: LazyToUnicode,
+    to_unicode: Option<CMap>,
 }
 
 impl TrueTypeFont {
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
-        let to_unicode = LazyToUnicode::new(dict, loader.cmap_resolver, None);
+        let to_unicode = read_to_unicode(dict, loader.cmap_resolver);
 
         if let Some(embedded) = EmbeddedKind::new(dict, loader) {
             return Some(Self {
@@ -35,7 +35,7 @@ impl TrueTypeFont {
             });
         }
 
-        let fallback = |to_unicode| {
+        let fallback = || {
             let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
             let fallback_query = FallbackFontQuery::new(dict, &descriptor);
             let standard_font = fallback_query.pick_standard_font();
@@ -47,7 +47,7 @@ impl TrueTypeFont {
                     true,
                     &loader.programs,
                 )?),
-                to_unicode,
+                to_unicode: to_unicode.clone(),
             })
         };
 
@@ -57,7 +57,7 @@ impl TrueTypeFont {
                 to_unicode,
             })
         } else {
-            fallback(to_unicode)
+            fallback()
         }
     }
 
@@ -153,7 +153,7 @@ impl TrueTypeFont {
     }
 
     pub(crate) fn char_code_to_unicode(&self, code: u32) -> Option<BfString> {
-        if let Some(to_unicode) = self.to_unicode.get()
+        if let Some(to_unicode) = &self.to_unicode
             && let Some(c) = to_unicode.lookup_bf_string(code)
         {
             return Some(c);

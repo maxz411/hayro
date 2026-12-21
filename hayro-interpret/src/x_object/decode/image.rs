@@ -198,25 +198,28 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             && self.ctx.scale_factors == (1.0, 1.0)
             && self.ctx.width == self.obj.width()
             && self.ctx.height == self.obj.height()
-            && x0 + cw <= self.ctx.width
-            && y0 + ch <= self.ctx.height
+            && let Some(x1) = x0.checked_add(cw)
+            && let Some(y1) = y0.checked_add(ch)
+            && x1 <= self.ctx.width
+            && y1 <= self.ctx.height
             && cw > 0
             && ch > 0
+            && let Some(src_stride) = (self.ctx.width as usize).checked_mul(num_components)
+            && let Some(dst_stride) = (cw as usize).checked_mul(num_components)
+            && let Some(x_off) = (x0 as usize).checked_mul(num_components)
+            && let Some(src_len) = src_stride.checked_mul(self.ctx.height as usize)
+            && let Some(dst_len) = dst_stride.checked_mul(ch as usize)
+            && components.len() >= src_len
         {
-            let src_stride = self.ctx.width as usize * num_components;
-            let dst_stride = cw as usize * num_components;
-            let x_off = x0 as usize * num_components;
-            if components.len() >= src_stride * self.ctx.height as usize {
-                let mut cropped = Vec::with_capacity(dst_stride * ch as usize);
-                for row in y0 as usize..(y0 + ch) as usize {
-                    let start = row * src_stride + x_off;
-                    cropped.extend_from_slice(&components[start..start + dst_stride]);
-                }
-                components = cropped;
-                self.ctx.width = cw;
-                self.ctx.height = ch;
-                self.applied_crop_origin = Some((x0, y0));
+            let mut cropped = Vec::with_capacity(dst_len);
+            for row in y0 as usize..y1 as usize {
+                let start = row * src_stride + x_off;
+                cropped.extend_from_slice(&components[start..start + dst_stride]);
             }
+            components = cropped;
+            self.ctx.width = cw;
+            self.ctx.height = ch;
+            self.applied_crop_origin = Some((x0, y0));
         }
 
         if self

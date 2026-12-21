@@ -349,6 +349,7 @@ impl XRef {
             XRefInput::RootRef(root_ref) => {
                 let root = xref.get::<Dict<'_>>(root_ref).ok_or(XRefError::Unknown)?;
                 let pages_ref = root.get_ref(PAGES).ok_or(XRefError::Unknown)?;
+                let has_ocgs = root.get::<Dict<'_>>(OCPROPERTIES).is_some();
 
                 let td = TrailerData {
                     pages_ref: pages_ref.into(),
@@ -356,7 +357,7 @@ impl XRef {
                     version: None,
                 };
 
-                (td, false, Metadata::default())
+                (td, has_ocgs, Metadata::default())
             }
         };
 

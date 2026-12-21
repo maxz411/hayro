@@ -187,13 +187,11 @@ impl<'a> ImageXObject<'a> {
             let predecoded = if !context.predecoded_images.is_empty()
                 && self.transfer_function.is_none()
             {
-                let (x, y) = crate::util::x_y_advances(&transform);
-                let tw = (x.length() * width).ceil() as u32;
-                let th = (y.length() * height).ceil() as u32;
+                let hint = crate::util::image_decode_hint(&transform, self.width, self.height);
                 context
                     .predecoded_images
-                    .remove(&(self.cache_key(), (tw, th)))
-                    .map(|d| ((tw, th), d))
+                    .remove(&(self.cache_key(), hint))
+                    .map(|d| (hint, d))
             } else {
                 None
             };

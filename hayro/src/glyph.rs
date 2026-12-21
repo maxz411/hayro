@@ -262,7 +262,6 @@ impl Renderer<'_> {
                                             self.ctx.set_tint(None);
                                             tint_active = false;
                                         }
-                                        self.last_solid_paint = None;
                                         self.ctx.set_paint(color);
                                         self.ctx.set_transform(resolved_transform);
                                         self.ctx.fill_path(path.as_ref());
@@ -293,7 +292,6 @@ impl Renderer<'_> {
                         let id = outline_key(outline);
                         let (path, transform, _) =
                             self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
-                        self.last_solid_paint = None;
                         self.ctx.set_paint(color);
                         self.ctx.set_transform(transform);
                         self.ctx.fill_path(path.as_ref());

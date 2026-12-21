@@ -6,8 +6,7 @@ use crate::generated::glyph_names;
 use crate::program::{FontProgram, ProgramKind};
 use crate::standard_font::{StandardMatch, select_standard_font};
 use crate::{
-    FallbackFontQuery, FontFlags, FontQuery, LazyToUnicode, cached_predefined_cmap, stretch_factor,
-    strip_subset_prefix,
+    FallbackFontQuery, FontFlags, FontQuery, read_to_unicode, stretch_factor, strip_subset_prefix,
 };
 use hayro_cmap::{BfString, CMap, CharacterCollection, CidFamily, WritingMode};
 use hayro_syntax::object;
@@ -20,7 +19,6 @@ use kurbo::Vec2;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct Type0Font {
@@ -29,13 +27,14 @@ pub(crate) struct Type0Font {
     dw: f32,
     dw2: (f32, f32),
     widths: Widths<f32>,
-    encoding: Arc<CMap>,
-    to_unicode: LazyToUnicode,
+    encoding: CMap,
+    to_unicode: Option<CMap>,
     widths2: Widths<[f32; 3]>,
     cid_to_gid_map: CidToGIdMap,
     postscript_name: Option<String>,
     font_flags: Option<FontFlags>,
     fallback: bool,
+    to_unicode_is_cid_indexed: bool,
 }
 
 impl Type0Font {
@@ -106,11 +105,20 @@ impl Type0Font {
             .unwrap_or_default();
         let needs_inverse = program.kind() == ProgramKind::Cff && program.is_cid_keyed();
         let cid_to_gid_map = CidToGIdMap::new(&descendant_font, needs_inverse).unwrap_or_default();
-        let ucs2_fallback = character_collection
-            .as_ref()
-            .and_then(|cc| cc.family.ucs2_cmap())
-            .and_then(|ucs2_name| (cmap_resolver)(ucs2_name));
-        let to_unicode = LazyToUnicode::new(dict, cmap_resolver, ucs2_fallback);
+        let mut to_unicode = read_to_unicode(dict, cmap_resolver);
+        let mut to_unicode_is_cid_indexed = false;
+
+        if to_unicode.is_none()
+            && let Some(cc) = character_collection.as_ref()
+            && let Some(ucs2_name) = cc.family.ucs2_cmap()
+            && let Some(data) = (cmap_resolver)(ucs2_name)
+        {
+            let resolver = cmap_resolver.clone();
+            if let Some(ucs2_cmap) = CMap::parse(data, move |n| (resolver)(n)) {
+                to_unicode = Some(ucs2_cmap);
+                to_unicode_is_cid_indexed = true;
+            }
+        }
 
         let postscript_name = dict
             .get::<Name<'_>>(BASE_FONT)
@@ -133,6 +141,7 @@ impl Type0Font {
             postscript_name,
             font_flags,
             fallback,
+            to_unicode_is_cid_indexed,
         })
     }
 
@@ -141,8 +150,14 @@ impl Type0Font {
             return GlyphId::NOTDEF;
         };
 
+        let to_unicode_key = if self.to_unicode_is_cid_indexed {
+            cid
+        } else {
+            code.value
+        };
+
         if self.fallback
-            && let Some(glyph) = self.map_via_unicode(cid, code.value)
+            && let Some(glyph) = self.map_via_unicode(to_unicode_key)
         {
             return glyph;
         }
@@ -165,9 +180,8 @@ impl Type0Font {
         }
     }
 
-    fn map_via_unicode(&self, cid: u32, code_value: u32) -> Option<GlyphId> {
-        let (to_unicode, is_cid_indexed) = self.to_unicode.get_with_kind()?;
-        let key = if is_cid_indexed { cid } else { code_value };
+    fn map_via_unicode(&self, key: u32) -> Option<GlyphId> {
+        let to_unicode = self.to_unicode.as_ref()?;
 
         let unicode = to_unicode.lookup_bf_string(key).or_else(|| {
             for len in 0..4 {
@@ -186,7 +200,7 @@ impl Type0Font {
             BfString::String(s) => s,
         };
 
-        if !is_cid_indexed || self.program.kind() != ProgramKind::Sfnt {
+        if !self.to_unicode_is_cid_indexed || self.program.kind() != ProgramKind::Sfnt {
             return None;
         }
 
@@ -317,9 +331,9 @@ impl Type0Font {
     }
 
     pub(crate) fn char_code_to_unicode(&self, code: CharCode) -> Option<BfString> {
-        let (to_unicode, is_cid_indexed) = self.to_unicode.get_with_kind()?;
+        let to_unicode = self.to_unicode.as_ref()?;
 
-        if is_cid_indexed {
+        if self.to_unicode_is_cid_indexed {
             return to_unicode.lookup_bf_string(self.code_to_cid(code).unwrap_or(0));
         }
 
@@ -502,11 +516,7 @@ fn read_cid_system_info(descendant_font: &Dict<'_>) -> Option<CharacterCollectio
     Some(CharacterCollection { family, supplement })
 }
 
-fn read_encoding(
-    object: &Object<'_>,
-    cmap_resolver: &CMapResolverFn,
-    depth: u32,
-) -> Option<Arc<CMap>> {
+fn read_encoding(object: &Object<'_>, cmap_resolver: &CMapResolverFn, depth: u32) -> Option<CMap> {
     const MAX_DEPTH: u32 = 16;
     if depth >= MAX_DEPTH {
         return None;
@@ -516,11 +526,12 @@ fn read_encoding(
         Object::Name(n) => {
             let cmap_type = hayro_cmap::CMapName::from_bytes(n.deref());
             match cmap_type {
-                hayro_cmap::CMapName::IdentityH => Some(Arc::new(CMap::identity_h())),
-                hayro_cmap::CMapName::IdentityV => Some(Arc::new(CMap::identity_v())),
+                hayro_cmap::CMapName::IdentityH => Some(CMap::identity_h()),
+                hayro_cmap::CMapName::IdentityV => Some(CMap::identity_v()),
                 _ => {
                     let data = (cmap_resolver)(cmap_type)?;
-                    cached_predefined_cmap(data, cmap_resolver)
+                    let resolver = cmap_resolver.clone();
+                    CMap::parse(data, move |n| (resolver)(n))
                 }
             }
         }
@@ -529,13 +540,12 @@ fn read_encoding(
                 s.dict().get::<Object<'_>>(USE_CMAP)
             {
                 let base = read_encoding(&base, cmap_resolver, depth + 1)?;
-                return CMap::parse_with_base(&s.decoded_data().ok()?, (*base).clone())
-                    .map(Arc::new);
+                return CMap::parse_with_base(&s.decoded_data().ok()?, base);
             }
 
             let decoded = s.decoded_data().ok()?;
             let resolver = cmap_resolver.clone();
-            CMap::parse(&decoded, move |n| (resolver)(n)).map(Arc::new)
+            CMap::parse(&decoded, move |n| (resolver)(n))
         }
         _ => None,
     }

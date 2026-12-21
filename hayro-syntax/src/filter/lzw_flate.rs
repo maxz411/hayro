@@ -27,51 +27,40 @@ pub(crate) mod flate {
 
     #[cfg(feature = "unsafe")]
     fn inflate(mut data: &[u8], zero_window: bool) -> Result<Vec<u8>, Vec<u8>> {
-        use core::cell::RefCell;
         use zlib_rs::{Inflate, InflateFlush, Status};
 
         static ZEROS: [u8; WINDOW_SIZE] = [0; WINDOW_SIZE];
-        std::thread_local! {
-            static INFLATER: RefCell<Inflate> = RefCell::new(Inflate::new(false, 15));
+        let mut inflate = Inflate::new(false, 15);
+        if zero_window {
+            inflate.set_dictionary(&ZEROS).ok();
         }
 
-        INFLATER.with(|cell| {
-            let mut inflate = cell.borrow_mut();
-            inflate.reset(false);
-            if zero_window {
-                inflate.set_dictionary(&ZEROS).ok();
+        let initial = data.len().clamp(512, WINDOW_SIZE);
+        let mut out: Vec<u8> = Vec::with_capacity(initial);
+
+        loop {
+            if out.len() == out.capacity() {
+                let grow = out.capacity().max(initial);
+                out.reserve(grow);
             }
 
-            let initial = data.len().clamp(512, WINDOW_SIZE);
-            let mut out: Vec<u8> = Vec::with_capacity(initial);
-
-            loop {
-                if out.len() == out.capacity() {
-                    let grow = out.capacity().max(initial);
-                    out.reserve(grow);
-                }
-
-                let (total_in, total_out) = (inflate.total_in(), inflate.total_out());
-                let result = inflate.decompress_uninit(
-                    data,
-                    out.spare_capacity_mut(),
-                    InflateFlush::Finish,
-                );
-                let consumed = (inflate.total_in() - total_in) as usize;
-                let produced = (inflate.total_out() - total_out) as usize;
-                // SAFETY: `zlib_rs` initialized the first `produced` bytes of `spare_capacity_mut()`.
-                unsafe {
-                    out.set_len(out.len() + produced);
-                }
-                data = data.get(consumed..).unwrap_or_default();
-
-                match result {
-                    Ok(Status::Ok | Status::BufError) if consumed != 0 || produced != 0 => {}
-                    Ok(_) => return Ok(out),
-                    Err(_) => return Err(out),
-                }
+            let (total_in, total_out) = (inflate.total_in(), inflate.total_out());
+            let result =
+                inflate.decompress_uninit(data, out.spare_capacity_mut(), InflateFlush::Finish);
+            let consumed = (inflate.total_in() - total_in) as usize;
+            let produced = (inflate.total_out() - total_out) as usize;
+            // SAFETY: `zlib_rs` initialized the first `produced` bytes of `spare_capacity_mut()`.
+            unsafe {
+                out.set_len(out.len() + produced);
             }
-        })
+            data = data.get(consumed..).unwrap_or_default();
+
+            match result {
+                Ok(Status::Ok | Status::BufError) if consumed != 0 || produced != 0 => {}
+                Ok(_) => return Ok(out),
+                Err(_) => return Err(out),
+            }
+        }
     }
 
     #[cfg(not(feature = "unsafe"))]

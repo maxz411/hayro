@@ -117,143 +117,15 @@ impl DeviceN {
     }
 }
 
-impl DeviceN {
-    fn convert_cached_rgb(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
-        const CACHE_BITS: usize = 14;
-        const CACHE_SIZE: usize = 1 << CACHE_BITS;
-        const CACHE_MASK: usize = CACHE_SIZE - 1;
-        const BATCH_CAP: usize = 256;
-
-        let nc = self.num_components as usize;
-        let num_encoded = self.alternate_space.num_components() as usize;
-        let n_out = self.tint_transform.num_outputs();
-        let mut components = [0.0_f32; MAX_COMPONENTS];
-        let mut values = [0.0_f32; MAX_COMPONENTS];
-        let fallback = self
-            .alternate_space
-            .encode_values(&self.alternate_space.initial_color());
-
-        // Direct-mapped L2-resident cache: (packed_key, [r, g, b, valid_flag]).
-        let mut cache = vec![(0_u32, [0_u8; 4]); CACHE_SIZE];
-        let mut batch_alt = Vec::with_capacity(BATCH_CAP * num_encoded);
-        let mut batch_meta: [(usize, usize, u32, usize); BATCH_CAP] = [(0, 0, 0, 0); BATCH_CAP];
-        let mut batch_len = 0_usize;
-        let mut alt_len = 0_usize;
-        let mut batch_rgb = [0_u8; BATCH_CAP * 3];
-
-        let out_chunks = output.as_chunks_mut::<3>().0;
-        let mut prev: Option<(u32, [u8; 3])> = None;
-
-        for (px_idx, pixel) in input.chunks_exact(nc).enumerate() {
-            if px_idx >= out_chunks.len() {
-                break;
-            }
-            let key: u32 = match nc {
-                2 => u32::from(pixel[0]) | (u32::from(pixel[1]) << 8),
-                3 => {
-                    u32::from(pixel[0]) | (u32::from(pixel[1]) << 8) | (u32::from(pixel[2]) << 16)
-                }
-                4 => u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]),
-                _ => unreachable!(),
-            };
-
-            if let Some((pk, rgb)) = prev
-                && pk == key
-            {
-                out_chunks[px_idx] = rgb;
-                continue;
-            }
-
-            let slot = (key.wrapping_mul(0x9E37_79B1) >> (32 - CACHE_BITS)) as usize & CACHE_MASK;
-            let entry = cache[slot];
-            if entry.1[3] != 0 && entry.0 == key {
-                let rgb = [entry.1[0], entry.1[1], entry.1[2]];
-                out_chunks[px_idx] = rgb;
-                prev = Some((key, rgb));
-                continue;
-            }
-
-            let alt_idx = if batch_len > 0 && batch_meta[batch_len - 1].2 == key {
-                // Deduplicate runs of an identical uncached color within the batch so a
-                // flat image evaluates the tint transform and alternate space once.
-                batch_meta[batch_len - 1].3
-            } else {
-                for (c, &v) in components[..nc].iter_mut().zip(pixel) {
-                    *c = u8_to_f32(v);
-                }
-                if self
-                    .tint_transform
-                    .eval(&components[..nc], &mut values[..n_out])
-                    .is_some()
-                {
-                    batch_alt.extend(self.alternate_space.encode_values(&values[..n_out]));
-                } else {
-                    batch_alt.extend_from_slice(&fallback);
-                }
-                let idx = alt_len;
-                alt_len += 1;
-                idx
-            };
-            batch_meta[batch_len] = (px_idx, slot, key, alt_idx);
-            batch_len += 1;
-
-            if batch_len == BATCH_CAP {
-                self.alternate_space
-                    .convert(&batch_alt, &mut batch_rgb[..alt_len * 3])?;
-                for &(idx, sl, k, ai) in &batch_meta[..batch_len] {
-                    let rgb = [
-                        batch_rgb[ai * 3],
-                        batch_rgb[ai * 3 + 1],
-                        batch_rgb[ai * 3 + 2],
-                    ];
-                    out_chunks[idx] = rgb;
-                    cache[sl] = (k, [rgb[0], rgb[1], rgb[2], 1]);
-                    prev = Some((k, rgb));
-                }
-                batch_alt.clear();
-                batch_len = 0;
-                alt_len = 0;
-            }
-        }
-
-        if batch_len > 0 {
-            self.alternate_space
-                .convert(&batch_alt, &mut batch_rgb[..alt_len * 3])?;
-            for &(idx, sl, k, ai) in &batch_meta[..batch_len] {
-                let rgb = [
-                    batch_rgb[ai * 3],
-                    batch_rgb[ai * 3 + 1],
-                    batch_rgb[ai * 3 + 2],
-                ];
-                out_chunks[idx] = rgb;
-                cache[sl] = (k, [rgb[0], rgb[1], rgb[2], 1]);
-            }
-        }
-
-        Some(())
-    }
-}
-
 impl ToRgb for DeviceN {
     fn convert(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
-        let nc = self.num_components as usize;
-        if nc == 1 {
+        if self.num_components == 1 {
             let lookup = self.u8_lookup()?;
-            for (&v, out) in input.iter().zip(output.as_chunks_mut::<3>().0) {
-                *out = lookup[v as usize];
+            for (input, output) in input.iter().zip(output.as_chunks_mut::<3>().0) {
+                output.copy_from_slice(&lookup[*input as usize]);
             }
+
             Some(())
-        } else if (2..=4).contains(&nc) && input.len() / nc >= 1_024 {
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if input.len() / nc >= 32_768 && input.len() / nc == output.len() / 3 {
-                use rayon::prelude::*;
-                const CHUNK_PX: usize = 16_384;
-                return input
-                    .par_chunks(CHUNK_PX * nc)
-                    .zip(output.par_chunks_mut(CHUNK_PX * 3))
-                    .try_for_each(|(i, o)| self.convert_cached_rgb(i, o));
-            }
-            self.convert_cached_rgb(input, output)
         } else {
             self.convert_inner(input, output)
         }

@@ -59,6 +59,12 @@ pub trait Device<'a> {
     fn begin_marked_content(&mut self, _tag: &[u8], _properties: Option<&Dict<'_>>) {}
     /// Called at the end of a marked content sequence (EMC).
     fn end_marked_content(&mut self) {}
+    /// Whether this device benefits from parallel page-level image predecoding.
+    /// Defaults to `false` so text-only and non-raster devices do not pay for it.
+    #[doc(hidden)]
+    fn predecode_images(&self) -> bool {
+        false
+    }
 }
 
 /// A device that discards all drawing operations.

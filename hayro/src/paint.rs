@@ -24,10 +24,6 @@ impl Renderer<'_> {
         let paint: PaintType = match paint {
             Paint::Color(c) => {
                 let rgba = c.to_rgba().to_rgba8();
-                if self.last_solid_paint == Some(rgba) {
-                    return None;
-                }
-                self.last_solid_paint = Some(rgba);
                 self.ctx.set_paint_transform(Affine::IDENTITY);
                 self.ctx
                     .set_paint(AlphaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
@@ -143,7 +139,6 @@ impl Renderer<'_> {
             }
         };
 
-        self.last_solid_paint = None;
         self.ctx.set_paint_transform(paint_transform);
         self.ctx.set_paint(paint);
 

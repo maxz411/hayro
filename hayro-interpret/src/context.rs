@@ -51,7 +51,6 @@ impl<'a> InterpreterCache<'a> {
 pub struct Context<'a> {
     stack: StateStack<'a>,
     path: BezPath,
-    path_is_exact_zero_len: bool,
     sub_path_start: Point,
     last_point: Point,
     clip: Option<FillRule>,
@@ -66,7 +65,7 @@ pub struct Context<'a> {
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(crate) predecoded_images:
-        rustc_hash::FxHashMap<(u128, (u32, u32)), crate::x_object::DecodedImage>,
+        rustc_hash::FxHashMap<(u128, Option<(u32, u32)>), crate::x_object::DecodedImage>,
 }
 
 impl<'a> Context<'a> {
@@ -93,15 +92,9 @@ impl<'a> Context<'a> {
         nesting_depth: u32,
     ) -> Self {
         let ocg_state = if xref.has_optional_content_groups() {
-            let root_ref = xref.root_id();
-            let inactive = cache.object_cache.get_or_insert_with(
-                crate::util::hash128(&("ocg_inactive", root_ref)),
-                || {
-                    xref.get::<Dict<'_>>(root_ref)
-                        .and_then(|catalog| OcgState::parse_inactive(&catalog))
-                },
-            );
-            OcgState::from_inactive(inactive)
+            xref.get::<Dict<'_>>(xref.root_id())
+                .map(|catalog| OcgState::from_catalog(&catalog))
+                .unwrap_or_default()
         } else {
             OcgState::default()
         };
@@ -116,7 +109,6 @@ impl<'a> Context<'a> {
             clip: None,
             bbox: vec![bbox],
             path: BezPath::new(),
-            path_is_exact_zero_len: false,
             interpreter_cache: cache.clone(),
             ocg_state,
             nesting_depth,
@@ -386,14 +378,6 @@ impl<'a> Context<'a> {
         } else {
             *ctm *= transform;
         }
-    }
-
-    pub(crate) fn path_is_exact_zero_len(&self) -> bool {
-        self.path_is_exact_zero_len
-    }
-
-    pub(crate) fn set_path_is_exact_zero_len(&mut self, value: bool) {
-        self.path_is_exact_zero_len = value;
     }
 
     pub(crate) fn get_color_space(

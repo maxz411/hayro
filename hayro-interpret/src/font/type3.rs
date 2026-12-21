@@ -11,13 +11,6 @@ use hayro_syntax::content::ops::TypedInstruction;
 use hayro_syntax::object::dict::keys::RESOURCES;
 use hayro_syntax::page::Resources;
 use kurbo::{Affine, BezPath};
-use std::sync::Arc;
-
-#[derive(Clone)]
-struct CachedCharProc {
-    data: Arc<[u8]>,
-    is_shape_glyph: bool,
-}
 
 pub(crate) fn render_glyph<'a>(
     glyph: &Type3Glyph<'a>,
@@ -41,36 +34,28 @@ pub(crate) fn render_glyph<'a>(
     state.text_state = TextState::default();
 
     let program = glyph.glyph.program()?;
-    let cached = glyph.cache.object_cache.get_or_insert_with(
-        crate::util::hash128(&("type3_charproc", glyph.glyph.cache_key())),
-        || {
-            let decoded = program.decoded_data().ok()?;
-            let data: Arc<[u8]> = Arc::from(decoded.as_ref());
-            let mut iter = TypedIter::new(&data);
-            let mut is_shape_glyph = true;
+    let decoded = program.decoded_data().ok()?;
+    let iter = TypedIter::new(decoded.as_ref());
 
-            while let Some(op) = iter.next() {
-                match op {
-                    TypedInstruction::ShapeGlyph(_) => {
-                        break;
-                    }
-                    TypedInstruction::ColorGlyph(_) => {
-                        is_shape_glyph = false;
-                        break;
-                    }
-                    _ => {}
+    let is_shape_glyph = {
+        let mut iter = iter.clone();
+        let mut is_shape_glyph = true;
+
+        while let Some(op) = iter.next() {
+            match op {
+                TypedInstruction::ShapeGlyph(_) => {
+                    break;
                 }
+                TypedInstruction::ColorGlyph(_) => {
+                    is_shape_glyph = false;
+                    break;
+                }
+                _ => {}
             }
+        }
 
-            Some(CachedCharProc {
-                data,
-                is_shape_glyph,
-            })
-        },
-    )?;
-
-    let iter = TypedIter::new(&cached.data);
-    let is_shape_glyph = cached.is_shape_glyph;
+        is_shape_glyph
+    };
 
     let mut context = Context::new_with(
         state.ctm,

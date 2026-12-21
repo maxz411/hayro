@@ -1,81 +1,16 @@
 use crate::Renderer;
 use crate::scale::FastDownscalePlan;
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
-use hayro_interpret::util::x_y_advances;
-use hayro_interpret::{CacheKey, FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
+use hayro_interpret::util::{image_decode_hint, x_y_advances};
+use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
 use kurbo::{Affine, Rect};
-use pic_scale::{
-    ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
-};
-use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler};
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
 
 // Hermite has no negative weights, so resampled premultiplied color never exceeds alpha.
 pub(super) const RESAMPLING_FUNCTION: ResamplingFunction = ResamplingFunction::Hermite;
-
-const MAX_IMAGE_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMAGE_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PLAN_CACHE_ENTRIES: usize = 256;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ImageCacheKey {
-    stream_key: u128,
-    width: u32,
-    height: u32,
-    // Present iff `needs_resize_hint`; carries the exact decode hint so draws on
-    // opposite sides of reduced-decode cutoffs (e.g. JPEG 3x/6x) cannot alias.
-    decode_hint: Option<(u32, u32)>,
-    in_type3_glyph: bool,
-    force_interpolate: bool,
-    stencil_rgb: Option<[u8; 3]>,
-}
-
-#[derive(Clone)]
-struct CachedImage {
-    pixmap: Arc<Pixmap>,
-    additional_transform: Affine,
-    quality: ImageQuality,
-}
-
-#[derive(Default)]
-pub(crate) struct ImageCache {
-    entries: FxHashMap<ImageCacheKey, CachedImage>,
-    total_bytes: usize,
-}
-
-impl ImageCache {
-    fn get(&self, key: &ImageCacheKey) -> Option<CachedImage> {
-        self.entries.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: ImageCacheKey, value: CachedImage) {
-        let bytes =
-            usize::from(value.pixmap.width()) * usize::from(value.pixmap.height()) * 4;
-        if bytes > MAX_IMAGE_CACHE_ENTRY_BYTES {
-            return;
-        }
-        if self.total_bytes + bytes > MAX_IMAGE_CACHE_TOTAL_BYTES {
-            self.entries.clear();
-            self.total_bytes = 0;
-        }
-        if self.entries.insert(key, value).is_none() {
-            self.total_bytes += bytes;
-        }
-    }
-}
-
-type PlanKey = (u32, u32, u32, u32);
-
-#[derive(Default)]
-pub(crate) struct PlanCache {
-    fast: FxHashMap<PlanKey, Option<Arc<FastDownscalePlan>>>,
-    planar: FxHashMap<PlanKey, Arc<Resampling<u8, 1>>>,
-    rgb: FxHashMap<PlanKey, Arc<Resampling<u8, 3>>>,
-    rgba: FxHashMap<PlanKey, Arc<Resampling<u8, 4>>>,
-}
 
 #[derive(Clone, Copy)]
 enum ImagePixelFormat {
@@ -235,7 +170,7 @@ impl Renderer<'_> {
         &mut self,
         image_data: impl Into<RenderImageData>,
         alpha_data: Option<LumaData>,
-    ) -> Option<CachedImage> {
+    ) {
         let mut image_data = image_data.into();
         let mut alpha_data = alpha_data;
         let mut cur_transform = *self.ctx.transform();
@@ -255,7 +190,7 @@ impl Renderer<'_> {
                 || (a.interpolate || self.global.force_image_interpolation) != interpolate)
         {
             self.draw_image_with_alpha_mask(image_data, alpha_data.unwrap());
-            return None;
+            return;
         }
 
         let mut quality = if interpolate {
@@ -269,7 +204,6 @@ impl Renderer<'_> {
         let needs_resize = x_scale < 1.0 || y_scale < 1.0;
 
         // Crop large axis-aligned images to visible bounds without altering resampling phase.
-        let mut was_cropped = false;
         let mut resize_subrect: Option<(usize, usize, usize, usize)> = None;
         let (new_width, new_height) = if needs_resize {
             let w = (img_width as f32 * x_scale)
@@ -299,7 +233,7 @@ impl Renderer<'_> {
                     vis = vis.intersect(r.abs());
                 }
                 if vis.width() <= 0.0 || vis.height() <= 0.0 {
-                    return None;
+                    return;
                 }
                 if !needs_resize {
                     let src_rect = cur_transform
@@ -311,7 +245,7 @@ impl Renderer<'_> {
                     let sx1 = src_rect.x1.ceil().clamp(0.0, f64::from(img_width)) as u32;
                     let sy1 = src_rect.y1.ceil().clamp(0.0, f64::from(img_height)) as u32;
                     if sx0 >= sx1 || sy0 >= sy1 {
-                        return None;
+                        return;
                     }
                     let cw = sx1 - sx0;
                     let ch = sy1 - sy0;
@@ -327,7 +261,6 @@ impl Renderer<'_> {
                             cur_transform *= Affine::translate((f64::from(sx0), f64::from(sy0)));
                             img_width = cw;
                             img_height = ch;
-                            was_cropped = true;
                         }
                     }
                 } else if interpolate {
@@ -345,7 +278,7 @@ impl Renderer<'_> {
                     let dx1 = dst_rect.x1.ceil().clamp(0.0, f64::from(new_width)) as usize;
                     let dy1 = dst_rect.y1.ceil().clamp(0.0, f64::from(new_height)) as usize;
                     if dx0 >= dx1 || dy0 >= dy1 {
-                        return None;
+                        return;
                     }
                     let ow = dx1 - dx0;
                     let oh = dy1 - dy0;
@@ -371,7 +304,6 @@ impl Renderer<'_> {
                 let (resized_alpha, used_sub) = resize_image_data(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     alpha.data,
                     img_width,
                     img_height,
@@ -388,7 +320,6 @@ impl Renderer<'_> {
                     additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
                     img_width = ow as u32;
                     img_height = oh as u32;
-                    was_cropped = true;
                 } else {
                     img_width = new_width;
                     img_height = new_height;
@@ -432,7 +363,6 @@ impl Renderer<'_> {
                 let (resized, used_sub) = resize_image_data(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     luma.data,
                     img_width,
                     img_height,
@@ -449,7 +379,6 @@ impl Renderer<'_> {
                     additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
                     img_width = ow as u32;
                     img_height = oh as u32;
-                    was_cropped = true;
                 } else {
                     img_width = new_width;
                     img_height = new_height;
@@ -484,7 +413,6 @@ impl Renderer<'_> {
                 let (resized, used_sub) = downscale_with_alpha::<1>(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     luma.data,
                     alpha.data,
                     img_width,
@@ -501,7 +429,6 @@ impl Renderer<'_> {
                     additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
                     img_width = ow as u32;
                     img_height = oh as u32;
-                    was_cropped = true;
                 } else {
                     img_width = new_width;
                     img_height = new_height;
@@ -519,7 +446,6 @@ impl Renderer<'_> {
                 downscale_with_alpha::<3>(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     rgb.data,
                     alpha.data,
                     img_width,
@@ -532,7 +458,6 @@ impl Renderer<'_> {
                 let (resized, used_sub) = resize_image_data(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     rgb.data,
                     img_width,
                     img_height,
@@ -551,7 +476,6 @@ impl Renderer<'_> {
                 additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
                 img_width = ow as u32;
                 img_height = oh as u32;
-                was_cropped = true;
             } else {
                 img_width = new_width;
                 img_height = new_height;
@@ -589,7 +513,6 @@ impl Renderer<'_> {
                 let (resized, used_sub) = resize_image_data(
                     self.global.level,
                     &self.global.scaler,
-                    &self.global.plan_cache,
                     rgba_data,
                     img_width,
                     img_height,
@@ -606,7 +529,6 @@ impl Renderer<'_> {
                     additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
                     img_width = ow as u32;
                     img_height = oh as u32;
-                    was_cropped = true;
                 } else {
                     img_width = new_width;
                     img_height = new_height;
@@ -646,21 +568,7 @@ impl Renderer<'_> {
             },
         ));
 
-        self.draw_pixmap(
-            pixmap.clone(),
-            quality,
-            cur_transform * additional_transform,
-        );
-
-        if was_cropped {
-            return None;
-        }
-
-        Some(CachedImage {
-            pixmap,
-            additional_transform,
-            quality,
-        })
+        self.draw_pixmap(pixmap, quality, cur_transform * additional_transform);
     }
 
     fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
@@ -675,7 +583,6 @@ impl Renderer<'_> {
             },
         };
 
-        self.last_solid_paint = None;
         self.ctx.set_transform(transform);
         self.ctx.set_paint(image);
         self.ctx
@@ -699,80 +606,14 @@ impl Renderer<'_> {
 
         let orig_w = image.width();
         let orig_h = image.height();
+        let decode_hint = image_decode_hint(&transform, orig_w, orig_h);
         let (x, y) = x_y_advances(&transform);
-        let x_scale = x.length() as f32;
-        let y_scale = y.length() as f32;
-        let target_width = (x.length() * orig_w as f64).ceil() as u32;
-        let target_height = (y.length() * orig_h as f64).ceil() as u32;
-        let needs_resize_hint = x_scale < 1.0 || y_scale < 1.0;
-        let decode_hint = needs_resize_hint.then_some((target_width, target_height));
-        let key_w = if needs_resize_hint {
-            (orig_w as f32 * x_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32
-        } else {
-            orig_w
-        };
-        let key_h = if needs_resize_hint {
-            (orig_h as f32 * y_scale)
-                .ceil()
-                .max(1.0)
-                .min((u16::MAX / 2) as f32) as u32
-        } else {
-            orig_h
-        };
+        let needs_resize_hint = (x.length() as f32) < 1.0 || (y.length() as f32) < 1.0;
 
         match image {
             hayro_interpret::Image::Stencil(s) => {
-                if let Paint::Color(c) = s.paint() {
-                    let color = c.to_rgba().to_rgba8();
-                    let cache_key = ImageCacheKey {
-                        stream_key: s.cache_key(),
-                        width: key_w,
-                        height: key_h,
-                        decode_hint,
-                        in_type3_glyph: self.in_type3_glyph,
-                        force_interpolate: self.global.force_image_interpolation,
-                        stencil_rgb: Some([color[0], color[1], color[2]]),
-                    };
-                    if let Some(cached) = self.global.image_cache.borrow().get(&cache_key) {
-                        let alpha = color[3];
-                        let blend_mode = self.ctx.blend_mode();
-                        let push_layer =
-                            alpha != 255 || blend_mode != peniko::BlendMode::default();
-                        self.ctx.set_transform(transform);
-                        if push_layer {
-                            self.ctx.push_layer(
-                                None,
-                                Some(blend_mode),
-                                Some(alpha as f32 / 255.0),
-                                None,
-                                None,
-                            );
-                        }
-                        let old_rule = *self.ctx.fill_rule();
-                        self.ctx.set_fill_rule(Fill::NonZero);
-                        self.draw_pixmap(
-                            cached.pixmap,
-                            cached.quality,
-                            transform * cached.additional_transform,
-                        );
-                        if push_layer {
-                            self.ctx.pop_layer();
-                        }
-                        self.ctx.set_fill_rule(old_rule);
-                        self.ctx
-                            .set_aliasing_threshold(self.global.aliasing_threshold);
-                        return;
-                    }
-                }
-
                 s.with_stencil(
                     |stencil, paint| {
-                        let can_cache = stencil.scale_factors == (1.0, 1.0)
-                            && stencil.width == orig_w
-                            && stencil.height == orig_h;
                         transform *= Affine::scale_non_uniform(
                             stencil.scale_factors.0 as f64,
                             stencil.scale_factors.1 as f64,
@@ -799,7 +640,7 @@ impl Renderer<'_> {
                                 let old_rule = *self.ctx.fill_rule();
                                 self.ctx.set_fill_rule(Fill::NonZero);
 
-                                let drawn = self.draw_image(
+                                self.draw_image(
                                     RenderImageData::Solid(SolidColorImage {
                                         color: [color[0], color[1], color[2]],
                                         width: stencil.width,
@@ -808,21 +649,6 @@ impl Renderer<'_> {
                                     }),
                                     Some(stencil),
                                 );
-                                if can_cache && let Some(cached) = drawn {
-                                    let cache_key = ImageCacheKey {
-                                        stream_key: s.cache_key(),
-                                        width: key_w,
-                                        height: key_h,
-                                        decode_hint,
-                                        in_type3_glyph: self.in_type3_glyph,
-                                        force_interpolate: self.global.force_image_interpolation,
-                                        stencil_rgb: Some([color[0], color[1], color[2]]),
-                                    };
-                                    self.global
-                                        .image_cache
-                                        .borrow_mut()
-                                        .insert(cache_key, cached);
-                                }
 
                                 if push_layer {
                                     self.ctx.pop_layer();
@@ -935,33 +761,10 @@ impl Renderer<'_> {
                             }
                         };
                     },
-                    Some((target_width, target_height)),
+                    decode_hint,
                 );
             }
             hayro_interpret::Image::Raster(r) => {
-                let cacheable = !r.has_transfer_function();
-                let cache_key = cacheable.then(|| ImageCacheKey {
-                    stream_key: r.cache_key(),
-                    width: key_w,
-                    height: key_h,
-                    decode_hint,
-                    in_type3_glyph: self.in_type3_glyph,
-                    force_interpolate: self.global.force_image_interpolation,
-                    stencil_rgb: None,
-                });
-                if let Some(key) = cache_key
-                    && let Some(cached) = self.global.image_cache.borrow().get(&key)
-                {
-                    self.draw_pixmap(
-                        cached.pixmap,
-                        cached.quality,
-                        transform * cached.additional_transform,
-                    );
-                    self.ctx
-                        .set_aliasing_threshold(self.global.aliasing_threshold);
-                    return;
-                }
-
                 let pre_crop = if !needs_resize_hint
                     && !self.in_type3_glyph
                     && !r.has_mask()
@@ -1017,24 +820,14 @@ impl Renderer<'_> {
                 r.with_rgba_cropped(
                     |image, alpha, crop_origin| {
                         let (sx, sy) = image.scale_factors();
-                        let can_cache = crop_origin.is_none()
-                            && cache_key.is_some()
-                            && (sx, sy) == (1.0, 1.0)
-                            && image.width() == orig_w
-                            && image.height() == orig_h;
                         transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
                         if let Some((ox, oy)) = crop_origin {
                             transform *= Affine::translate((f64::from(ox), f64::from(oy)));
                         }
                         self.ctx.set_transform(transform);
-                        let drawn = self.draw_image(image, alpha);
-                        if can_cache
-                            && let (Some(key), Some(cached)) = (cache_key, drawn)
-                        {
-                            self.global.image_cache.borrow_mut().insert(key, cached);
-                        }
+                        self.draw_image(image, alpha);
                     },
-                    Some((target_width, target_height)),
+                    decode_hint,
                     pre_crop,
                 );
             }
@@ -1167,33 +960,12 @@ fn crop_render_image(img: &mut RenderImageData, x0: u32, y0: u32, cw: u32, ch: u
     }
 }
 
-fn get_fast_plan(
-    plan_cache: &RefCell<PlanCache>,
-    src_width: u32,
-    src_height: u32,
-    new_width: u32,
-    new_height: u32,
-) -> Option<Arc<FastDownscalePlan>> {
-    let key = (src_width, src_height, new_width, new_height);
-    let mut cache = plan_cache.borrow_mut();
-    if let Some(plan) = cache.fast.get(&key) {
-        return plan.clone();
-    }
-    let plan = FastDownscalePlan::new(src_width, src_height, new_width, new_height).map(Arc::new);
-    if cache.fast.len() >= MAX_PLAN_CACHE_ENTRIES {
-        cache.fast.clear();
-    }
-    cache.fast.insert(key, plan.clone());
-    plan
-}
-
 type Subrect = (usize, usize, usize, usize);
 type ResizedResult = (Vec<u8>, Option<Subrect>);
 
 fn resize_image_data(
     level: Level,
     scaler: &Scaler,
-    plan_cache: &RefCell<PlanCache>,
     data: Vec<u8>,
     src_width: u32,
     src_height: u32,
@@ -1202,7 +974,7 @@ fn resize_image_data(
     subrect: Option<Subrect>,
     pixel_format: ImagePixelFormat,
 ) -> ResizedResult {
-    if let Some(plan) = get_fast_plan(plan_cache, src_width, src_height, new_width, new_height) {
+    if let Some(plan) = FastDownscalePlan::new(src_width, src_height, new_width, new_height) {
         let out = if let Some((dx0, dy0, ow, oh)) = subrect {
             match pixel_format {
                 ImagePixelFormat::Luma => plan.resample_subrect::<1>(level, &data, dx0, dy0, ow, oh),
@@ -1221,46 +993,29 @@ fn resize_image_data(
         return (out, subrect);
     }
 
-    let key = (src_width, src_height, new_width, new_height);
     let source_size = ImageSize::new(src_width as usize, src_height as usize);
     let target_size = ImageSize::new(new_width as usize, new_height as usize);
     let out = match pixel_format {
         ImagePixelFormat::Luma => {
-            let plan = get_or_insert_plan(&mut plan_cache.borrow_mut().planar, key, || {
-                scaler.plan_planar_resampling(source_size, target_size)
-            });
+            let plan = scaler
+                .plan_planar_resampling(source_size, target_size)
+                .unwrap();
             run_resampling::<1>(&*plan, &data, src_width, src_height, new_width, new_height)
         }
         ImagePixelFormat::Rgb => {
-            let plan = get_or_insert_plan(&mut plan_cache.borrow_mut().rgb, key, || {
-                scaler.plan_rgb_resampling(source_size, target_size)
-            });
+            let plan = scaler
+                .plan_rgb_resampling(source_size, target_size)
+                .unwrap();
             run_resampling::<3>(&*plan, &data, src_width, src_height, new_width, new_height)
         }
         ImagePixelFormat::PremultipliedRgba => {
-            let plan = get_or_insert_plan(&mut plan_cache.borrow_mut().rgba, key, || {
-                scaler.plan_rgba_resampling(source_size, target_size, false)
-            });
+            let plan = scaler
+                .plan_rgba_resampling(source_size, target_size, false)
+                .unwrap();
             run_resampling::<4>(&*plan, &data, src_width, src_height, new_width, new_height)
         }
     };
     (out, None)
-}
-
-fn get_or_insert_plan<const N: usize>(
-    map: &mut FxHashMap<PlanKey, Arc<Resampling<u8, N>>>,
-    key: PlanKey,
-    create: impl FnOnce() -> Result<Arc<Resampling<u8, N>>, PicScaleError>,
-) -> Arc<Resampling<u8, N>> {
-    if let Some(plan) = map.get(&key) {
-        return plan.clone();
-    }
-    let plan = create().unwrap();
-    if map.len() >= MAX_PLAN_CACHE_ENTRIES {
-        map.clear();
-    }
-    map.insert(key, plan.clone());
-    plan
 }
 
 fn run_resampling<const N: usize>(
@@ -1284,7 +1039,6 @@ fn run_resampling<const N: usize>(
 fn downscale_with_alpha<const N: usize>(
     level: Level,
     scaler: &Scaler,
-    plan_cache: &RefCell<PlanCache>,
     mut color: Vec<u8>,
     alpha: Vec<u8>,
     src_width: u32,
@@ -1293,7 +1047,7 @@ fn downscale_with_alpha<const N: usize>(
     new_height: u32,
     subrect: Option<Subrect>,
 ) -> ResizedResult {
-    if let Some(plan) = get_fast_plan(plan_cache, src_width, src_height, new_width, new_height) {
+    if let Some(plan) = FastDownscalePlan::new(src_width, src_height, new_width, new_height) {
         if let Some((dx0, dy0, ow, oh)) = subrect {
             let (sy0, sy1) = plan.source_row_range(dy0, dy0 + oh);
             let p0 = sy0 * src_width as usize;
@@ -1350,7 +1104,6 @@ fn downscale_with_alpha<const N: usize>(
     let (color, _) = resize_image_data(
         level,
         scaler,
-        plan_cache,
         color,
         src_width,
         src_height,
@@ -1362,7 +1115,6 @@ fn downscale_with_alpha<const N: usize>(
     let (alpha, _) = resize_image_data(
         level,
         scaler,
-        plan_cache,
         alpha,
         src_width,
         src_height,

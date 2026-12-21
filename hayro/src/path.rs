@@ -147,14 +147,14 @@ impl Renderer<'_> {
                         Cap::Square => (*p0 - dir * half, *p1 + dir * half),
                         Cap::Round => unreachable!(),
                     };
-                    self.path_scratch.truncate(0);
-                    self.path_scratch.move_to(a + n);
-                    self.path_scratch.line_to(b + n);
-                    self.path_scratch.line_to(b - n);
-                    self.path_scratch.line_to(a - n);
-                    self.path_scratch.close_path();
+                    let mut quad = BezPath::new();
+                    quad.move_to(a + n);
+                    quad.line_to(b + n);
+                    quad.line_to(b - n);
+                    quad.line_to(a - n);
+                    quad.close_path();
                     self.ctx.set_fill_rule(convert_fill_rule(FillRule::NonZero));
-                    self.ctx.fill_path(&self.path_scratch);
+                    self.ctx.fill_path(&quad);
                     if clip_path.is_some() {
                         self.ctx.pop_clip();
                     }
