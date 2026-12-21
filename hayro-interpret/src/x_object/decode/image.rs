@@ -277,11 +277,12 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 
     fn decode_alpha(&mut self, image: &mut ImageData) -> Option<LumaData> {
-        if let Some((alpha, matte_rgb)) = self.resolve_matte()
-            && alpha.width == self.ctx.width
-            && alpha.height == self.ctx.height
-        {
-            unpremultiply(image, &alpha.data, &matte_rgb);
+        let matte = self.resolve_matte();
+
+        if let Some((Some(alpha), matte_rgb)) = matte {
+            if alpha.width == self.ctx.width && alpha.height == self.ctx.height {
+                unpremultiply(image, &alpha.data, &matte_rgb);
+            }
 
             return Some(alpha);
         }
@@ -311,6 +312,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
                 interpolate: self.obj.interpolate,
                 scale_factors: self.ctx.scale_factors,
             })
+            // A broken `SMask` with `/Matte` already failed to decode above.
+        } else if matte.is_some() {
+            None
             // `SMask` takes precedence over `Mask`.
         } else if let Some(s_mask) = dict
             .get::<Stream<'_>>(SMASK)
@@ -329,7 +333,7 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         }
     }
 
-    fn resolve_matte(&self) -> Option<(LumaData, [u8; 3])> {
+    fn resolve_matte(&self) -> Option<(Option<LumaData>, [u8; 3])> {
         let s_mask = self.obj.stream.dict().get::<Stream<'_>>(SMASK)?;
         let matte = s_mask.dict().get::<ColorComponents>(MATTE)?;
 
@@ -341,10 +345,11 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         let mut matte_rgb = [0_u8; 3];
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
-        let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
         // Match `decode_context`: decode at full resolution when `/Matte` applies so
         // unpremultiplication sees identical dimensions.
-        let alpha = decode_mask(&mask_obj, None)?.luma;
+        let alpha = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)
+            .and_then(|mask_obj| decode_mask(&mask_obj, None))
+            .map(|decoded| decoded.luma);
 
         Some((alpha, matte_rgb))
     }
