@@ -12,15 +12,19 @@ exclude = ["/tests/", "/generate_huffman_tables.py"]
 autotests = false
 
 [features]
-default = ["std", "image", "simd"]
+default = ["std", "image", "simd", "parallel"]
 std = ["hayro-ccitt/std"]
 simd = ["fearless_simd", "std"]
 image = ["dep:image", "std"]
+parallel = ["dep:rayon", "std"]
 
 [dependencies]
 fearless_simd = { workspace = true, optional = true }
 hayro-ccitt = { workspace = true }
 image = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

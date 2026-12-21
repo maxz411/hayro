@@ -56,11 +56,90 @@ pub(crate) fn decode(
         out_colorspace = ColorSpace::RGB;
     }
 
-    decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(out_colorspace));
+    if !image_params.is_indexed
+        && u64::from(image_params.width) * u64::from(image_params.height) >= 1_000_000
+        && let Some((tw, th)) = image_params.target_dimension
+        && tw > 0
+        && th > 0
+        && image_params.width >= tw.saturating_mul(3)
+        && image_params.height >= th.saturating_mul(3)
+        && let Some(res) = super::dct_reduced::decode(
+            &data,
+            image_params,
+            (tw, th),
+            input_color_space,
+            out_colorspace,
+        )
+    {
+        return Some(res);
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let parallel_ycbcr = out_colorspace == ColorSpace::RGB
+        && input_color_space == ColorSpace::YCbCr
+        && decoder
+            .dimensions()
+            .is_some_and(|(w, h)| w.saturating_mul(h) >= 2_000_000);
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    let parallel_ycbcr = false;
+
+    let decode_colorspace = if parallel_ycbcr {
+        ColorSpace::YCbCr
+    } else {
+        out_colorspace
+    };
+
+    decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(decode_colorspace));
     let mut decoded = decoder.decode().ok()?;
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if parallel_ycbcr {
+        use rayon::prelude::*;
+        // Match zune-jpeg's exact Q14 BT.601 coefficients.
+        const Y_CF: i32 = 16_384;
+        const CR_CF: i32 = 22_970;
+        const CB_CF: i32 = 29_032;
+        const C_G_CR: i32 = -11_700;
+        const C_G_CB: i32 = -5_638;
+        const YUV_RND: i32 = 8_191;
+        decoded.par_chunks_mut(65_536 * 3).for_each(|chunk| {
+            for px in chunk.as_chunks_mut::<3>().0 {
+                let y0 = i32::from(px[0]) * Y_CF + YUV_RND;
+                let cb = i32::from(px[1]) - 128;
+                let cr = i32::from(px[2]) - 128;
+                px[0] = ((y0 + cr * CR_CF) >> 14).clamp(0, 255) as u8;
+                px[1] = ((y0 + cr * C_G_CR + cb * C_G_CB) >> 14).clamp(0, 255) as u8;
+                px[2] = ((y0 + cb * CB_CF) >> 14).clamp(0, 255) as u8;
+            }
+        });
+    }
 
     if out_colorspace == ColorSpace::YCCK {
         // See <https://github.com/mozilla/pdf.js/blob/69595a29192b7704733404a42a2ebb537601117b/src/core/jpg.js#L1331>
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if decoded.len() >= 131_072 * 4 {
+            use rayon::prelude::*;
+            decoded.par_chunks_mut(65_536 * 4).for_each(|chunk| {
+                for c in chunk.as_chunks_mut::<4>().0 {
+                    let y = c[0] as f32;
+                    let cb = c[1] as f32;
+                    let cr = c[2] as f32;
+                    c[0] = (434.456 - y - 1.402 * cr) as u8;
+                    c[1] = (119.541 - y + 0.344 * cb + 0.714 * cr) as u8;
+                    c[2] = (481.816 - y - 1.772 * cb) as u8;
+                }
+            });
+        } else {
+            for c in decoded.chunks_mut(4) {
+                let y = c[0] as f32;
+                let cb = c[1] as f32;
+                let cr = c[2] as f32;
+                c[0] = (434.456 - y - 1.402 * cr) as u8;
+                c[1] = (119.541 - y + 0.344 * cb + 0.714 * cr) as u8;
+                c[2] = (481.816 - y - 1.772 * cb) as u8;
+            }
+        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         for c in decoded.chunks_mut(4) {
             let y = c[0] as f32;
             let cb = c[1] as f32;

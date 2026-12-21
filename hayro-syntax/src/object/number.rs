@@ -118,46 +118,74 @@ impl Readable<'_> for Number {
 impl Number {
     #[inline(always)]
     pub(crate) fn read_simple(r: &mut Reader<'_>) -> Option<Self> {
-        let negative = match r.peek_byte() {
-            Some(b'-') => {
-                r.forward();
-                true
+        let mut pos = r.offset;
+        let num = Self::read_simple_slice(r.data, &mut pos)?;
+        r.offset = pos;
+        Some(num)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_simple_slice(data: &[u8], pos: &mut usize) -> Option<Self> {
+        let len = data.len();
+        let mut i = *pos;
+        if i >= len {
+            return None;
+        }
+        let first = data[i];
+        // Fast path for single-digit integers (`0`, `1`, etc.), very common in `cm`/`m`/`rg`/`g`.
+        let d0 = first.wrapping_sub(b'0');
+        if d0 < 10 {
+            let next = i + 1;
+            if next >= len || data[next] == b' ' || data[next] == b'\n' || data[next] == b'\r' {
+                *pos = next;
+                return Some(Self(InternalNumber::Integer(d0 as i64)));
             }
-            Some(b'+') => {
-                r.forward();
-                false
-            }
-            _ => false,
+        }
+        let negative = if first == b'-' {
+            i += 1;
+            true
+        } else if first == b'+' {
+            i += 1;
+            false
+        } else {
+            false
         };
 
         let mut mantissa: u64 = 0;
-        let mut read_digits = |r: &mut Reader<'_>| {
-            let start = r.offset();
-            while let Some(d) = r
-                .peek_byte()
-                .map(|b| b.wrapping_sub(b'0'))
-                .filter(|d| *d < 10)
-            {
-                mantissa = mantissa.wrapping_mul(10).wrapping_add(d as u64);
-                r.forward();
+        let int_start = i;
+        while i < len {
+            let d = data[i].wrapping_sub(b'0');
+            if d >= 10 {
+                break;
             }
-            r.offset() - start
-        };
-
-        let mut digits = read_digits(r);
+            mantissa = mantissa.wrapping_mul(10).wrapping_add(d as u64);
+            i += 1;
+        }
+        let mut digits = i - int_start;
         let mut decimal_shift = None;
-        if r.peek_byte() == Some(b'.') {
-            r.forward();
-            let fraction_digits = read_digits(r);
-            decimal_shift = Some(fraction_digits as u32);
-            digits += fraction_digits;
+        if i < len && data[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < len {
+                let d = data[i].wrapping_sub(b'0');
+                if d >= 10 {
+                    break;
+                }
+                mantissa = mantissa.wrapping_mul(10).wrapping_add(d as u64);
+                i += 1;
+            }
+            let frac_digits = i - frac_start;
+            decimal_shift = Some(frac_digits as u32);
+            digits += frac_digits;
         }
 
-        if digits == 0 || digits > 18 || r.peek_byte().is_some_and(is_regular_character) {
+        if digits == 0 || digits > 18 || (i < len && is_regular_character(data[i])) {
             return None;
         }
 
-        Self::from_parts(negative, mantissa, decimal_shift)
+        let num = Self::from_parts(negative, mantissa, decimal_shift)?;
+        *pos = i;
+        Some(num)
     }
 
     #[inline(always)]

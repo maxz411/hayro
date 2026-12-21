@@ -15,6 +15,7 @@ use hayro_syntax::object::Object;
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::ops::Deref;
 
 #[derive(Debug)]
@@ -179,7 +180,7 @@ struct EmbeddedKind {
     font_flags: Option<FontFlags>,
     encoding: Encoding,
     differences: FxHashMap<u8, String>,
-    code_to_glyph: Box<[GlyphId; 256]>,
+    code_to_glyph: Box<[Cell<u32>; 256]>,
     postscript_name: Option<String>,
     is_zapf_dingbats: bool,
 }
@@ -205,24 +206,17 @@ impl EmbeddedKind {
             Some((StandardFont::ZapfDingBats, _))
         );
 
-        let mut kind = Self {
+        Some(Self {
             base_font,
             differences,
             widths,
             missing_width,
             font_flags,
             encoding,
-            code_to_glyph: Box::new([GlyphId::NOTDEF; 256]),
+            code_to_glyph: Box::new([const { Cell::new(u32::MAX) }; 256]),
             postscript_name,
             is_zapf_dingbats,
-        };
-        let base_font = kind.base_font.clone();
-        let subtables = base_font.cmap_subtables();
-        kind.code_to_glyph = Box::new(std::array::from_fn(|code| {
-            kind.lookup_glyph(code as u8, &subtables)
-        }));
-
-        Some(kind)
+        })
     }
 
     fn is_non_symbolic(&self) -> bool {
@@ -242,7 +236,15 @@ impl EmbeddedKind {
     }
 
     fn map_code(&self, code: u8) -> GlyphId {
-        self.code_to_glyph[code as usize]
+        let cell = &self.code_to_glyph[code as usize];
+        let cached = cell.get();
+        if cached != u32::MAX {
+            return GlyphId::new(cached);
+        }
+        let subtables = self.base_font.cmap_subtables();
+        let gid = self.lookup_glyph(code, &subtables);
+        cell.set(gid.to_u32());
+        gid
     }
 
     fn char_code_to_unicode(&self, code: u8) -> Option<BfString> {
@@ -281,9 +283,8 @@ impl EmbeddedKind {
                 if subtable.platform() == CmapPlatform::Windows && subtable.encoding_id() == 1 {
                     glyph = glyph.or_else(|| {
                         glyph_names::get(lookup)
-                            .map(|n| n.to_string())
-                            .or_else(|| unicode_from_name(lookup).map(|n| n.to_string()))
                             .and_then(|n| n.chars().next())
+                            .or_else(|| unicode_from_name(lookup))
                             .and_then(|c| subtable.map(u32::from(c)))
                             .filter(|g| *g != GlyphId::NOTDEF)
                     });

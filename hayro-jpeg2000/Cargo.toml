@@ -16,14 +16,19 @@ fearless_simd = { workspace = true, optional = true }
 image = { workspace = true, default-features = false, optional = true }
 moxcms = { workspace = true, optional = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
 [features]
-default = ["std", "simd", "image"]
+default = ["std", "simd", "image", "parallel"]
 # Enable std library support. Disable for no_std environments.
 std = []
 # Enable SIMD via `fearless_simd`.
 simd = ["fearless_simd", "std"]
 # Integration with the `image` crate.
 image = ["dep:image", "dep:moxcms", "std"]
+# Enable multi-threaded decoding on native targets.
+parallel = ["dep:rayon", "std"]
 
 [lints]
 workspace = true

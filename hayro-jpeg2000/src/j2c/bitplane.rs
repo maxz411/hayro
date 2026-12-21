@@ -17,22 +17,33 @@ pub(crate) fn decode(
     storage: &DecompositionStorage<'_>,
     strict: bool,
 ) -> Result<()> {
-    tile_ctx.bit_plane_decode_context.reset(
+    decode_with(
         code_block,
         sub_band_type,
-        style,
         total_bitplanes,
-        strict,
-    )?;
-    tile_ctx.bit_plane_decode_buffers.reset();
-
-    decode_inner(
-        code_block,
-        storage,
+        style,
         &mut tile_ctx.bit_plane_decode_context,
         &mut tile_ctx.bit_plane_decode_buffers,
+        storage,
+        strict,
     )
-    .ok_or(DecodingError::CodeBlockDecodeFailure)?;
+}
+
+pub(crate) fn decode_with(
+    code_block: &CodeBlock,
+    sub_band_type: SubBandType,
+    total_bitplanes: u8,
+    style: &CodeBlockStyle,
+    bp_ctx: &mut BitPlaneDecodeContext,
+    bp_buffers: &mut BitPlaneDecodeBuffers,
+    storage: &DecompositionStorage<'_>,
+    strict: bool,
+) -> Result<()> {
+    bp_ctx.reset(code_block, sub_band_type, style, total_bitplanes, strict)?;
+    bp_buffers.reset();
+
+    decode_inner(code_block, storage, bp_ctx, bp_buffers)
+        .ok_or(DecodingError::CodeBlockDecodeFailure)?;
 
     Ok(())
 }
@@ -43,43 +54,37 @@ fn decode_inner(
     ctx: &mut BitPlaneDecodeContext,
     bp_buffers: &mut BitPlaneDecodeBuffers,
 ) -> Option<()> {
-    bp_buffers.reset();
-
-    let mut last_segment_idx = 0;
-    let mut coding_passes = 0;
-
-    for layer in &storage.layers[code_block.layers.start..code_block.layers.end] {
-        if let Some(range) = layer.segments.clone() {
-            let layer_segments = &storage.segments[range.clone()];
-            for segment in layer_segments {
-                if segment.idx != last_segment_idx {
-                    assert_eq!(segment.idx, last_segment_idx + 1);
-
-                    bp_buffers
-                        .segment_ranges
-                        .push(bp_buffers.combined_layers.len());
-                    bp_buffers.segment_coding_passes.push(coding_passes);
-                    last_segment_idx += 1;
-                }
-
-                bp_buffers.combined_layers.extend(segment.data);
-                coding_passes += segment.coding_pases;
-            }
-        }
-    }
-
-    assert_eq!(coding_passes, code_block.number_of_coding_passes);
-
-    bp_buffers
-        .segment_ranges
-        .push(bp_buffers.combined_layers.len());
-    bp_buffers.segment_coding_passes.push(coding_passes);
-
     let is_normal_mode =
         !ctx.style.selective_arithmetic_coding_bypass && !ctx.style.termination_on_each_pass;
 
     if is_normal_mode {
-        let mut decoder = ArithmeticDecoder::new(&bp_buffers.combined_layers);
+        // Fast path: avoid copying segment bytes when the code block has a single segment.
+        let mut single_slice: Option<&[u8]> = None;
+        let mut total_segments = 0_usize;
+        for layer in &storage.layers[code_block.layers.start..code_block.layers.end] {
+            if let Some(range) = layer.segments.clone() {
+                for segment in &storage.segments[range] {
+                    total_segments += 1;
+                    single_slice = Some(segment.data);
+                }
+            }
+        }
+
+        let data: &[u8] = if total_segments == 1 {
+            single_slice.unwrap()
+        } else {
+            bp_buffers.reset();
+            for layer in &storage.layers[code_block.layers.start..code_block.layers.end] {
+                if let Some(range) = layer.segments.clone() {
+                    for segment in &storage.segments[range] {
+                        bp_buffers.combined_layers.extend(segment.data);
+                    }
+                }
+            }
+            &bp_buffers.combined_layers
+        };
+
+        let mut decoder = ArithmeticDecoder::new(data);
         let end = code_block
             .number_of_coding_passes
             .min(ctx.max_coding_passes);
@@ -90,6 +95,38 @@ fn decode_inner(
             handle_coding_passes(0, end, ctx, &mut decoder)?;
         }
     } else {
+        bp_buffers.reset();
+
+        let mut last_segment_idx = 0;
+        let mut coding_passes = 0;
+
+        for layer in &storage.layers[code_block.layers.start..code_block.layers.end] {
+            if let Some(range) = layer.segments.clone() {
+                let layer_segments = &storage.segments[range.clone()];
+                for segment in layer_segments {
+                    if segment.idx != last_segment_idx {
+                        assert_eq!(segment.idx, last_segment_idx + 1);
+
+                        bp_buffers
+                            .segment_ranges
+                            .push(bp_buffers.combined_layers.len());
+                        bp_buffers.segment_coding_passes.push(coding_passes);
+                        last_segment_idx += 1;
+                    }
+
+                    bp_buffers.combined_layers.extend(segment.data);
+                    coding_passes += segment.coding_pases;
+                }
+            }
+        }
+
+        assert_eq!(coding_passes, code_block.number_of_coding_passes);
+
+        bp_buffers
+            .segment_ranges
+            .push(bp_buffers.combined_layers.len());
+        bp_buffers.segment_coding_passes.push(coding_passes);
+
         for segment in 0..bp_buffers.segment_coding_passes.len() - 1 {
             let start_coding_pass = bp_buffers.segment_coding_passes[segment];
             let end_coding_pass =
@@ -207,6 +244,11 @@ impl CoefficientState {
     }
 
     #[inline(always)]
+    fn set_decoded_bit_position_fast(&mut self, position: u8) {
+        self.0 = position;
+    }
+
+    #[inline(always)]
     fn decoded_bit_position(&self) -> u8 {
         self.0 & DECODED_BIT_POSITION_MASK
     }
@@ -241,6 +283,29 @@ impl CoefficientState {
 pub(crate) struct Coefficient(u32);
 
 impl Coefficient {
+    #[inline(always)]
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn reconstructed_no_roi(&self, state: &CoefficientState, irreversible: bool) -> f32 {
+        let raw_mag = self.0 & !0x80000000;
+        if raw_mag == 0 {
+            return 0.0;
+        }
+        let bit_position = state.decoded_bit_position();
+        let sign = self.0 >> 31;
+        let mag_f = raw_mag as f32;
+        let val = if irreversible || bit_position != 0 {
+            mag_f + 0.5 * (1_u32 << bit_position) as f32
+        } else {
+            mag_f
+        };
+        if sign != 0 { -val } else { val }
+    }
+
+    #[inline(always)]
     pub(crate) fn reconstructed(
         &self,
         state: &CoefficientState,
@@ -360,7 +425,7 @@ pub(crate) struct BitPlaneDecodeContext {
     strict: bool,
     max_coding_passes: u8,
     sub_band_type: SubBandType,
-    contexts: [ArithmeticDecoderContext; 19],
+    contexts: [ArithmeticDecoderContext; 32],
     current_bit_position: u8,
 }
 
@@ -379,7 +444,7 @@ impl Default for BitPlaneDecodeContext {
             max_coding_passes: 0,
             strict: false,
             sub_band_type: SubBandType::LowLow,
-            contexts: [ArithmeticDecoderContext::default(); 19],
+            contexts: [ArithmeticDecoderContext::default(); 32],
             current_bit_position: 0,
         }
     }
@@ -387,7 +452,7 @@ impl Default for BitPlaneDecodeContext {
 
 impl BitPlaneDecodeContext {
     fn can_use_fast_path(&self) -> bool {
-        self.height.is_multiple_of(4) && !self.style.vertically_causal_context
+        !self.style.vertically_causal_context
     }
 
     pub(crate) fn reset(
@@ -403,27 +468,40 @@ impl BitPlaneDecodeContext {
         let padded_height = height + COEFFICIENTS_PADDING * 2;
         let num_coefficients = padded_width as usize * padded_height as usize;
 
-        self.coefficients.clear();
-        self.coefficients
-            .resize(num_coefficients, Coefficient::default());
-
-        self.neighbor_significances.clear();
-        self.neighbor_significances
-            .resize(num_coefficients, NeighborSignificances::default());
-
-        self.coefficient_states.clear();
-        self.coefficient_states
-            .resize(num_coefficients, CoefficientState::default());
-
-        self.stripe_flags.clear();
-        self.stripe_flags
-            .resize((height.div_ceil(4) + 2) as usize * padded_width as usize, 0);
-
         self.width = width;
         self.padded_width = padded_width;
         self.height = height;
         self.sub_band_type = sub_band_type;
         self.style = *code_block_style;
+
+        let is_normal_mode = !code_block_style.selective_arithmetic_coding_bypass
+            && !code_block_style.termination_on_each_pass;
+        let use_fast = is_normal_mode && self.can_use_fast_path();
+
+        self.coefficients.clear();
+        self.coefficients
+            .resize(num_coefficients, Coefficient::default());
+
+        if use_fast {
+            // Fast path never reads `neighbor_significances`, and only reads
+            // `coefficient_states[idx]` for non-zero coefficients whose position it overwrites.
+            if self.coefficient_states.len() < num_coefficients {
+                self.coefficient_states
+                    .resize(num_coefficients, CoefficientState::default());
+            }
+            self.stripe_flags.clear();
+            self.stripe_flags
+                .resize((height.div_ceil(4) + 2) as usize * padded_width as usize, 0);
+        } else {
+            self.neighbor_significances.clear();
+            self.neighbor_significances
+                .resize(num_coefficients, NeighborSignificances::default());
+
+            self.coefficient_states.clear();
+            self.coefficient_states
+                .resize(num_coefficients, CoefficientState::default());
+        }
+
         self.reset_contexts();
 
         // Lenient on files whose missing bitplanes exceed the total (issue 399).
@@ -476,7 +554,7 @@ impl BitPlaneDecodeContext {
     }
 
     fn reset_contexts(&mut self) {
-        for context in &mut self.contexts {
+        for context in &mut self.contexts[..19] {
             context.reset();
         }
 
@@ -705,21 +783,21 @@ fn for_each_position(
 
 #[rustfmt::skip]
 const SIGN_CONTEXT_LOOKUP: [(u8, u8); 256] = [
-    (9,0), (10,0), (10,1), (0,0), (12,0), (13,0), (11,0), (0,0), (12,1), (11,1), 
-    (13,1), (0,0), (0,0), (0,0), (0,0), (0,0), (12,0), (13,0), (11,0), (0,0), 
-    (12,0), (13,0), (11,0), (0,0), (9,0), (10,0), (10,1), (0,0), (0,0), (0,0), 
-    (0,0), (0,0), (12,1), (11,1), (13,1), (0,0), (9,0), (10,0), (10,1), (0,0), 
+    (9,0), (10,0), (10,1), (0,0), (12,0), (13,0), (11,0), (0,0), (12,1), (11,1),
+    (13,1), (0,0), (0,0), (0,0), (0,0), (0,0), (12,0), (13,0), (11,0), (0,0),
+    (12,0), (13,0), (11,0), (0,0), (9,0), (10,0), (10,1), (0,0), (0,0), (0,0),
+    (0,0), (0,0), (12,1), (11,1), (13,1), (0,0), (9,0), (10,0), (10,1), (0,0),
     (12,1), (11,1), (13,1), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0),
     (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0),
-    (0,0), (0,0), (0,0), (10,0), (10,0), (9,0), (0,0), (13,0), (13,0), (12,0), 
-    (0,0), (11,1), (11,1), (12,1), (0,0), (0,0), (0,0), (0,0), (0,0), (13,0), 
-    (13,0), (12,0), (0,0), (13,0), (13,0), (12,0), (0,0), (10,0), (10,0), (9,0), 
-    (0,0), (0,0), (0,0), (0,0), (0,0), (11,1), (11,1), (12,1), (0,0), (10,0), 
-    (10,0), (9,0), (0,0), (11,1), (11,1), (12,1), (0,0), (0,0), (0,0), (0,0), 
-    (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), 
-    (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (10,1), (9,0), (10,1), (0,0), 
-    (11,0), (12,0), (11,0), (0,0), (13,1), (12,1), (13,1), (0,0), (0,0), (0,0), 
-    (0,0), (0,0), (11,0), (12,0), (11,0), (0,0), (11,0), (12,0), (11,0), (0,0), 
+    (0,0), (0,0), (0,0), (10,0), (10,0), (9,0), (0,0), (13,0), (13,0), (12,0),
+    (0,0), (11,1), (11,1), (12,1), (0,0), (0,0), (0,0), (0,0), (0,0), (13,0),
+    (13,0), (12,0), (0,0), (13,0), (13,0), (12,0), (0,0), (10,0), (10,0), (9,0),
+    (0,0), (0,0), (0,0), (0,0), (0,0), (11,1), (11,1), (12,1), (0,0), (10,0),
+    (10,0), (9,0), (0,0), (11,1), (11,1), (12,1), (0,0), (0,0), (0,0), (0,0),
+    (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0),
+    (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (10,1), (9,0), (10,1), (0,0),
+    (11,0), (12,0), (11,0), (0,0), (13,1), (12,1), (13,1), (0,0), (0,0), (0,0),
+    (0,0), (0,0), (11,0), (12,0), (11,0), (0,0), (11,0), (12,0), (11,0), (0,0),
     (10,1), (9,0), (10,1), (0,0), (0,0), (0,0), (0,0), (0,0), (13,1), (12,1), 
     (13,1), (0,0), (10,1), (9,0), (10,1), (0,0), (13,1), (12,1), (13,1), (0,0),
     (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), (0,0), 
@@ -972,8 +1050,7 @@ mod fast_path {
                             return None;
                         }
                     }
-
-                    reset_for_next_bitplane(ctx);
+                    // `cleanup_pass` clears `FLAG_ZERO_CODED_ALL` on every active column.
                 }
                 1 => significance_propagation_pass(ctx, decoder),
                 2 => magnitude_refinement_pass(ctx, decoder),
@@ -989,20 +1066,82 @@ mod fast_path {
     }
 
     fn cleanup_pass(ctx: &mut BitPlaneDecodeContext, decoder: &mut ArithmeticDecoder<'_>) {
+        let mut dec = *decoder;
         let zero_contexts = zero_context_lookup(ctx.sub_band_type);
+        let width = ctx.width as usize;
+        let stride = ctx.padded_width as usize;
+        let full_stripes = (ctx.height / 4) as usize;
+        let rem = ctx.height % 4;
+        let padding = COEFFICIENTS_PADDING as usize;
+        let mut flag_base = padding * stride + padding;
+        let mut coefficient_base = padding * stride + padding;
 
-        for_each_stripe_column(
-            ctx,
-            #[inline(always)]
-            |ctx, column| {
-                let mut flags = column.flags;
-                let use_rl = flags == 0;
+        for _ in 0..full_stripes {
+            let mut x = 0_usize;
+            while x < width {
+                let flag_idx = flag_base + x;
+                let mut flags = ctx.stripe_flags[flag_idx];
 
+                if flags == 0 {
+                    // Only attempt run-batching when at least 2 consecutive columns are zero.
+                    if x + 1 < width && ctx.stripe_flags[flag_idx + 1] == 0 {
+                        let rl_ctx = ctx.contexts[17];
+                        if rl_ctx.mps() == 0 {
+                            let run = dec.consume_zero_flag_mps_run(
+                                rl_ctx,
+                                &ctx.stripe_flags[flag_idx..flag_base + width],
+                            );
+                            if run >= 2 {
+                                x += run;
+                                continue;
+                            }
+                        }
+                    }
+
+                    let bit = dec.read_bit(&mut ctx.contexts[17]);
+
+                    if bit == 1 {
+                        let column = StripeColumn {
+                            flag_idx,
+                            coefficient_idx: coefficient_base + x,
+                            flags: 0,
+                            stride,
+                        };
+                        let mut num_zeroes = dec.read_bit(&mut ctx.contexts[18]);
+                        num_zeroes = (num_zeroes << 1) | dec.read_bit(&mut ctx.contexts[18]);
+                        cleanup_from_run_length(
+                            ctx,
+                            &mut dec,
+                            zero_contexts,
+                            column,
+                            &mut flags,
+                            num_zeroes,
+                        );
+                        ctx.stripe_flags[flag_idx] = flags & !FLAG_ZERO_CODED_ALL;
+                    }
+                    x += 1;
+                    continue;
+                }
+
+                if (flags & FLAG_SIGNIFICANT_ALL) == FLAG_SIGNIFICANT_ALL {
+                    if (flags & FLAG_ZERO_CODED_ALL) != 0 {
+                        ctx.stripe_flags[flag_idx] = flags & !FLAG_ZERO_CODED_ALL;
+                    }
+                    x += 1;
+                    continue;
+                }
+
+                let column = StripeColumn {
+                    flag_idx,
+                    coefficient_idx: coefficient_base + x,
+                    flags,
+                    stride,
+                };
                 macro_rules! cleanup {
                     ($coefficient_in_stripe:expr) => {
                         cleanup_coefficient(
                             ctx,
-                            decoder,
+                            &mut dec,
                             zero_contexts,
                             column,
                             &mut flags,
@@ -1012,32 +1151,44 @@ mod fast_path {
                         )
                     };
                 }
+                cleanup!(0);
+                cleanup!(1);
+                cleanup!(2);
+                cleanup!(3);
+                ctx.stripe_flags[flag_idx] = flags & !FLAG_ZERO_CODED_ALL;
+                x += 1;
+            }
 
-                if use_rl {
-                    let bit = decoder.read_bit(&mut ctx.contexts[17]);
+            flag_base += stride;
+            coefficient_base += 4 * stride;
+        }
 
-                    if bit == 1 {
-                        let mut num_zeroes = decoder.read_bit(&mut ctx.contexts[18]);
-                        num_zeroes = (num_zeroes << 1) | decoder.read_bit(&mut ctx.contexts[18]);
-                        cleanup_from_run_length(
-                            ctx,
-                            decoder,
-                            zero_contexts,
-                            column,
-                            &mut flags,
-                            num_zeroes,
-                        );
-                    }
-                } else {
-                    cleanup!(0);
-                    cleanup!(1);
-                    cleanup!(2);
-                    cleanup!(3);
+        if rem > 0 {
+            for x in 0..width {
+                let flag_idx = flag_base + x;
+                let mut flags = ctx.stripe_flags[flag_idx];
+                let column = StripeColumn {
+                    flag_idx,
+                    coefficient_idx: coefficient_base + x,
+                    flags,
+                    stride,
+                };
+                for lane in 0..rem {
+                    cleanup_coefficient(
+                        ctx,
+                        &mut dec,
+                        zero_contexts,
+                        column,
+                        &mut flags,
+                        lane,
+                        true,
+                        false,
+                    );
                 }
-
-                flags & !FLAG_ZERO_CODED_ALL
-            },
-        );
+                ctx.stripe_flags[flag_idx] = flags & !FLAG_ZERO_CODED_ALL;
+            }
+        }
+        *decoder = dec;
     }
 
     #[inline(always)]
@@ -1118,7 +1269,7 @@ mod fast_path {
             if !already_known_significant {
                 let ctx_label =
                     zero_contexts[((*flags >> shift) & FLAG_SIGNIFICANT_NEIGHBORS) as usize];
-                if decoder.read_bit(&mut ctx.contexts[ctx_label as usize]) == 0 {
+                if decoder.read_bit(&mut ctx.contexts[(ctx_label & 31) as usize]) == 0 {
                     return;
                 }
             }
@@ -1136,13 +1287,21 @@ mod fast_path {
         ctx: &mut BitPlaneDecodeContext,
         decoder: &mut ArithmeticDecoder<'_>,
     ) {
+        let mut dec = *decoder;
         let zero_contexts = zero_context_lookup(ctx.sub_band_type);
 
         for_each_stripe_column(
             ctx,
+            &mut dec,
             #[inline(always)]
-            |ctx, column| {
+            |ctx, decoder, column| {
                 let mut flags = column.flags;
+
+                if (flags & FLAG_SIGNIFICANT_ANY_MASK) == 0
+                    || (flags & FLAG_SIGNIFICANT_ALL) == FLAG_SIGNIFICANT_ALL
+                {
+                    return flags;
+                }
 
                 macro_rules! propagate {
                     ($coefficient_in_stripe:expr) => {
@@ -1157,16 +1316,33 @@ mod fast_path {
                     };
                 }
 
-                if flags != 0 {
-                    propagate!(0);
-                    propagate!(1);
-                    propagate!(2);
-                    propagate!(3);
-                }
+                propagate!(0);
+                propagate!(1);
+                propagate!(2);
+                propagate!(3);
 
                 flags
             },
+            #[inline(always)]
+            |ctx, decoder, column, rem| {
+                let mut flags = column.flags;
+                if (flags & FLAG_SIGNIFICANT_ANY_MASK) == 0 {
+                    return flags;
+                }
+                for lane in 0..rem {
+                    significance_propagation_coefficient(
+                        ctx,
+                        decoder,
+                        zero_contexts,
+                        column,
+                        &mut flags,
+                        lane,
+                    );
+                }
+                flags
+            },
         );
+        *decoder = dec;
     }
 
     #[inline(always)]
@@ -1186,7 +1362,7 @@ mod fast_path {
 
         if should_propagate {
             let ctx_label = zero_contexts[(shifted_flags & FLAG_SIGNIFICANT_NEIGHBORS) as usize];
-            let bit = decoder.read_bit(&mut ctx.contexts[ctx_label as usize]);
+            let bit = decoder.read_bit(&mut ctx.contexts[(ctx_label & 31) as usize]);
             *flags |= FLAG_ZERO_CODED_THIS << shift;
 
             if bit == 1 {
@@ -1205,61 +1381,92 @@ mod fast_path {
         ctx: &mut BitPlaneDecodeContext,
         decoder: &mut ArithmeticDecoder<'_>,
     ) {
-        for_each_stripe_column(
-            ctx,
-            #[inline(always)]
-            |ctx, column| {
-                let mut flags = column.flags;
+        let mut dec = *decoder;
+        let width = ctx.width as usize;
+        let stride = ctx.padded_width as usize;
+        let full_stripes = (ctx.height / 4) as usize;
+        let rem = ctx.height % 4;
+        let padding = COEFFICIENTS_PADDING as usize;
+        let bit_pos = ctx.current_bit_position;
+        let stripe_flags = ctx.stripe_flags.as_mut_slice();
+        let coefficients = ctx.coefficients.as_mut_slice();
+        let coefficient_states = ctx.coefficient_states.as_mut_slice();
+        let contexts = &mut ctx.contexts;
 
-                macro_rules! refine {
-                    ($coefficient_in_stripe:expr) => {
-                        magnitude_refinement_coefficient(
-                            ctx,
-                            decoder,
-                            column,
-                            &mut flags,
-                            $coefficient_in_stripe,
-                        )
-                    };
+        let mut flag_base = padding * stride + padding;
+        let mut coefficient_base = padding * stride + padding;
+
+        for _ in 0..full_stripes {
+            for x in 0..width {
+                let flag_idx = flag_base + x;
+                let orig_flags = stripe_flags[flag_idx];
+                // Lane k needs refinement iff significant AND not zero-coded in this bitplane.
+                let todo =
+                    orig_flags & FLAG_SIGNIFICANT_ALL & !((orig_flags & FLAG_ZERO_CODED_ALL) >> 17);
+                if todo == 0 {
+                    continue;
+                }
+                let mut flags = orig_flags;
+                let col_coeff_base = coefficient_base + x;
+
+                macro_rules! refine_lane {
+                    ($k:expr) => {{
+                        let shift = $k * FLAGS_PER_COEFFICIENT;
+                        if (todo & (FLAG_SIGNIFICANT_THIS << shift)) != 0 {
+                            let shifted = flags >> shift;
+                            let ctx_label = magnitude_refinement_context(shifted);
+                            let bit = dec.read_bit(&mut contexts[(ctx_label & 31) as usize]);
+                            let idx = col_coeff_base + $k * stride;
+                            coefficients[idx].push_bit_at(bit, bit_pos);
+                            coefficient_states[idx].set_decoded_bit_position_fast(bit_pos);
+                            flags |= FLAG_MAGNITUDE_REFINED_THIS << shift;
+                        }
+                    }};
                 }
 
-                if flags != 0 {
-                    refine!(0);
-                    refine!(1);
-                    refine!(2);
-                    refine!(3);
+                refine_lane!(0);
+                refine_lane!(1);
+                refine_lane!(2);
+                refine_lane!(3);
+
+                if flags != orig_flags {
+                    stripe_flags[flag_idx] = flags;
                 }
-
-                flags
-            },
-        );
-    }
-
-    #[inline(always)]
-    fn magnitude_refinement_coefficient(
-        ctx: &mut BitPlaneDecodeContext,
-        decoder: &mut ArithmeticDecoder<'_>,
-        column: StripeColumn,
-        flags: &mut u32,
-        coefficient_in_stripe: u32,
-    ) {
-        let shift = coefficient_in_stripe * FLAGS_PER_COEFFICIENT;
-        let shifted_flags = *flags >> shift;
-        let should_decode_refinement =
-            shifted_flags & (FLAG_SIGNIFICANT_THIS | FLAG_ZERO_CODED_THIS) == FLAG_SIGNIFICANT_THIS;
-
-        if should_decode_refinement {
-            let ctx_label = magnitude_refinement_context(shifted_flags);
-            let bit = decoder.read_bit(&mut ctx.contexts[ctx_label as usize]);
-            let coefficient_idx =
-                column.coefficient_idx + coefficient_in_stripe as usize * column.stride;
-            if bit == 1 {
-                push_magnitude_bit(ctx, coefficient_idx, bit);
             }
-            ctx.coefficient_states[coefficient_idx]
-                .set_decoded_bit_position(ctx.current_bit_position);
-            *flags |= FLAG_MAGNITUDE_REFINED_THIS << shift;
+
+            flag_base += stride;
+            coefficient_base += 4 * stride;
         }
+
+        if rem > 0 {
+            for x in 0..width {
+                let flag_idx = flag_base + x;
+                let orig_flags = stripe_flags[flag_idx];
+                let todo =
+                    orig_flags & FLAG_SIGNIFICANT_ALL & !((orig_flags & FLAG_ZERO_CODED_ALL) >> 17);
+                if todo == 0 {
+                    continue;
+                }
+                let mut flags = orig_flags;
+                let col_coeff_base = coefficient_base + x;
+                for lane in 0..rem {
+                    let shift = lane * FLAGS_PER_COEFFICIENT;
+                    if (todo & (FLAG_SIGNIFICANT_THIS << shift)) != 0 {
+                        let shifted = flags >> shift;
+                        let ctx_label = magnitude_refinement_context(shifted);
+                        let bit = dec.read_bit(&mut contexts[(ctx_label & 31) as usize]);
+                        let idx = col_coeff_base + lane as usize * stride;
+                        coefficients[idx].push_bit_at(bit, bit_pos);
+                        coefficient_states[idx].set_decoded_bit_position_fast(bit_pos);
+                        flags |= FLAG_MAGNITUDE_REFINED_THIS << shift;
+                    }
+                }
+                if flags != orig_flags {
+                    stripe_flags[flag_idx] = flags;
+                }
+            }
+        }
+        *decoder = dec;
     }
 
     #[inline(always)]
@@ -1296,7 +1503,7 @@ mod fast_path {
             | (((shifted_flags & FLAG_SIGNIFICANT_BOTTOM) != 0) as u32) << 7;
 
         let (ctx_label, xor_bit) = SIGN_CONTEXT_STRIPE_LOOKUP[lookup as usize];
-        decoder.read_bit(&mut ctx.contexts[ctx_label as usize]) ^ xor_bit as u32
+        decoder.read_bit(&mut ctx.contexts[(ctx_label & 31) as usize]) ^ xor_bit as u32
     }
 
     #[inline(always)]
@@ -1317,13 +1524,6 @@ mod fast_path {
         }
     }
 
-    #[inline(always)]
-    fn reset_for_next_bitplane(ctx: &mut BitPlaneDecodeContext) {
-        for flags in &mut ctx.stripe_flags {
-            *flags &= !FLAG_ZERO_CODED_ALL;
-        }
-    }
-
     #[derive(Copy, Clone)]
     struct StripeColumn {
         flag_idx: usize,
@@ -1335,31 +1535,70 @@ mod fast_path {
     #[inline(always)]
     fn for_each_stripe_column(
         ctx: &mut BitPlaneDecodeContext,
-        mut action: impl FnMut(&mut BitPlaneDecodeContext, StripeColumn) -> u32,
+        decoder: &mut ArithmeticDecoder<'_>,
+        mut action_full: impl FnMut(
+            &mut BitPlaneDecodeContext,
+            &mut ArithmeticDecoder<'_>,
+            StripeColumn,
+        ) -> u32,
+        mut action_rem: impl FnMut(
+            &mut BitPlaneDecodeContext,
+            &mut ArithmeticDecoder<'_>,
+            StripeColumn,
+            u32,
+        ) -> u32,
     ) {
         let width = ctx.width as usize;
         let stride = ctx.padded_width as usize;
-        let stripe_count = (ctx.height / 4) as usize;
+        let full_stripes = (ctx.height / 4) as usize;
+        let rem = ctx.height % 4;
         let padding = COEFFICIENTS_PADDING as usize;
         let mut flag_base = padding * stride + padding;
         let mut coefficient_base = padding * stride + padding;
 
-        for _ in 0..stripe_count {
+        for _ in 0..full_stripes {
             for x in 0..width {
                 let flag_idx = flag_base + x;
+                let orig_flags = ctx.stripe_flags[flag_idx];
+                if orig_flags == 0 {
+                    continue;
+                }
                 let column = StripeColumn {
                     flag_idx,
                     coefficient_idx: coefficient_base + x,
-                    flags: ctx.stripe_flags[flag_idx],
+                    flags: orig_flags,
                     stride,
                 };
-                let flags = action(ctx, column);
+                let flags = action_full(ctx, decoder, column);
 
-                ctx.stripe_flags[flag_idx] = flags;
+                if flags != orig_flags {
+                    ctx.stripe_flags[flag_idx] = flags;
+                }
             }
 
             flag_base += stride;
             coefficient_base += 4 * stride;
+        }
+
+        if rem > 0 {
+            for x in 0..width {
+                let flag_idx = flag_base + x;
+                let orig_flags = ctx.stripe_flags[flag_idx];
+                if orig_flags == 0 {
+                    continue;
+                }
+                let column = StripeColumn {
+                    flag_idx,
+                    coefficient_idx: coefficient_base + x,
+                    flags: orig_flags,
+                    stride,
+                };
+                let flags = action_rem(ctx, decoder, column, rem);
+
+                if flags != orig_flags {
+                    ctx.stripe_flags[flag_idx] = flags;
+                }
+            }
         }
     }
 
@@ -1384,7 +1623,8 @@ mod fast_path {
         let shift = coefficient_in_stripe * FLAGS_PER_COEFFICIENT;
         let coefficient_idx =
             column.coefficient_idx + coefficient_in_stripe as usize * column.stride;
-        ctx.coefficient_states[coefficient_idx].set_decoded_bit_position(ctx.current_bit_position);
+        ctx.coefficient_states[coefficient_idx]
+            .set_decoded_bit_position_fast(ctx.current_bit_position);
 
         ctx.stripe_flags[column.flag_idx - 1] |= FLAG_SIGNIFICANT_RIGHT << shift;
         *flags |= ((sign << FLAG_SIGN_THIS_SHIFT) | FLAG_SIGNIFICANT_THIS) << shift;
@@ -1435,6 +1675,8 @@ mod fast_path {
     const FLAG_SIGN_BOTTOM_THIS_SHIFT: u32 = 22;
     const FLAG_SIGN_BOTTOM_STRIPE_SHIFT: u32 = 31;
     const FLAG_ZERO_CODED_ALL: u32 = (1 << 21) | (1 << 24) | (1 << 27) | (1 << 30);
+    const FLAG_SIGNIFICANT_ALL: u32 = (1 << 4) | (1 << 7) | (1 << 10) | (1 << 13);
+    const FLAG_SIGNIFICANT_ANY_MASK: u32 = (1 << 18) - 1;
 
     const SIGN_CONTEXT_STRIPE_LOOKUP: [(u8, u8); 256] = build_sign_context_lookup();
 

@@ -61,8 +61,6 @@ const CHECK_INTERVAL: u32 = 1 << 16;
 pub(crate) const WORD_WORK: u32 = 4;
 
 // Filling a byte costs about 1/64 of decoding a pixel.
-pub(crate) const FILL_CHUNK: usize = 64 * CHECK_INTERVAL as usize;
-
 pub(crate) struct WorkCounter(u64);
 
 impl WorkCounter {

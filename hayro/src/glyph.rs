@@ -1,3 +1,4 @@
+use crate::glyph_cache::{OutlineGlyphKey, glyph_tint};
 use crate::{Renderer, convert_fill_rule};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
@@ -9,6 +10,12 @@ use vello_cpu::color::AlphaColor;
 const MIN_HINTING_PPEM: f64 = 4.0;
 const MAX_HINTING_PPEM: f64 = 128.0;
 
+#[inline]
+fn outline_key(glyph: &OutlineGlyph) -> OutlineGlyphKey {
+    let (font_key, gid) = glyph.cache_key();
+    (font_key, gid.map_or(u32::MAX, |g| g.to_u32()))
+}
+
 impl Renderer<'_> {
     fn fill_glyph<'a>(
         &mut self,
@@ -19,7 +26,7 @@ impl Renderer<'_> {
     ) {
         match glyph {
             Glyph::Outline(glyph) => {
-                let id = glyph.identifier().glyph_key();
+                let id = outline_key(glyph);
                 let (outline, transform, _) =
                     self.fill_outline(glyph, id, props.transform * transform, hint);
                 let props = DrawProps { transform, ..props };
@@ -43,7 +50,7 @@ impl Renderer<'_> {
     ) {
         match glyph {
             Glyph::Outline(glyph) => {
-                let outline = self.cached_outline(glyph, glyph.identifier().glyph_key());
+                let outline = self.cached_outline(glyph, outline_key(glyph));
                 self.stroke_path(
                     &(transform * outline.as_ref().clone()),
                     props,
@@ -68,7 +75,7 @@ impl Renderer<'_> {
     fn fill_outline(
         &self,
         glyph: &OutlineGlyph,
-        id: u128,
+        id: OutlineGlyphKey,
         transform: Affine,
         hint: bool,
     ) -> (Rc<BezPath>, Affine, bool) {
@@ -89,7 +96,7 @@ impl Renderer<'_> {
     fn cached_hinted_outline(
         &self,
         glyph: &OutlineGlyph,
-        id: u128,
+        id: OutlineGlyphKey,
         ppem: f32,
     ) -> Option<Rc<BezPath>> {
         self.cached_path(id, ppem, || {
@@ -97,14 +104,14 @@ impl Renderer<'_> {
         })
     }
 
-    fn cached_outline(&self, glyph: &OutlineGlyph, id: u128) -> Rc<BezPath> {
+    fn cached_outline(&self, glyph: &OutlineGlyph, id: OutlineGlyphKey) -> Rc<BezPath> {
         self.cached_path(id, 0.0, || Some(glyph.outline()))
             .unwrap_or_default()
     }
 
     fn cached_path(
         &self,
-        id: u128,
+        id: OutlineGlyphKey,
         ppem: f32,
         path: impl FnOnce() -> Option<BezPath>,
     ) -> Option<Rc<BezPath>> {
@@ -140,7 +147,7 @@ impl Renderer<'_> {
 
                 let (path, glyph_transform, _) = self.fill_outline(
                     outline,
-                    outline.identifier().glyph_key(),
+                    outline_key(outline),
                     transform * glyph.transform(),
                     hint,
                 );
@@ -158,7 +165,7 @@ impl Renderer<'_> {
                     return None;
                 };
 
-                let outline = self.cached_outline(outline, outline.identifier().glyph_key());
+                let outline = self.cached_outline(outline, outline_key(outline));
                 Some(glyph.transform() * outline.as_ref().clone())
             })
             .collect()
@@ -225,16 +232,72 @@ impl Renderer<'_> {
                     && self.global.aliasing_threshold.is_none()
                     && glyph_run.writing_mode() == WritingMode::Horizontal;
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
-                for glyph in glyph_run.glyphs() {
-                    let Glyph::Outline(outline) = &**glyph else {
-                        continue;
-                    };
+                if use_cache {
+                    let tint = glyph_tint(color);
+                    let mut tint_active = false;
+                    self.ctx.set_paint_transform(Affine::IDENTITY);
 
-                    let id = outline.identifier().glyph_key();
-                    let (path, transform, hinted) =
-                        self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
+                    for glyph in glyph_run.glyphs() {
+                        let Glyph::Outline(outline) = &**glyph else {
+                            continue;
+                        };
 
-                    if !use_cache || !self.fill_cached_glyph(id, hinted, &path, transform, color) {
+                        let id = outline_key(outline);
+                        let full_transform = props.transform * glyph.transform();
+                        let [_, b, _, d, _, _] = full_transform.as_coeffs();
+                        let ppem = d.abs() * 1000.0;
+                        let want_hint = hint
+                            && b == 0.0
+                            && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
+
+                        let (key, x, y, hit) =
+                            self.lookup_cached_glyph(id, want_hint, full_transform);
+                        let cached = match hit {
+                            Some(cached) => cached,
+                            None => {
+                                let (path, resolved_transform, _) =
+                                    self.fill_outline(outline, id, full_transform, hint);
+                                match self.insert_cached_glyph(key, &path, resolved_transform) {
+                                    Some(cached) => cached,
+                                    None => {
+                                        if tint_active {
+                                            self.ctx.set_tint(None);
+                                            tint_active = false;
+                                        }
+                                        self.ctx.set_paint(color);
+                                        self.ctx.set_transform(resolved_transform);
+                                        self.ctx.fill_path(path.as_ref());
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+
+                        if let Some(cached) = cached {
+                            if !tint_active && let Some(t) = tint {
+                                self.ctx.set_tint(Some(t));
+                                tint_active = true;
+                            }
+                            self.draw_cached_glyph(&cached, x, y);
+                        }
+                    }
+
+                    if tint_active {
+                        self.ctx.set_tint(None);
+                    }
+                } else {
+                    for glyph in glyph_run.glyphs() {
+                        let Glyph::Outline(outline) = &**glyph else {
+                            continue;
+                        };
+
+                        let id = outline_key(outline);
+                        let (path, transform, _) = self.fill_outline(
+                            outline,
+                            id,
+                            props.transform * glyph.transform(),
+                            hint,
+                        );
                         self.ctx.set_paint(color);
                         self.ctx.set_transform(transform);
                         self.ctx.fill_path(path.as_ref());
@@ -267,7 +330,7 @@ impl Renderer<'_> {
                         continue;
                     };
 
-                    let outline = self.cached_outline(outline, outline.identifier().glyph_key());
+                    let outline = self.cached_outline(outline, outline_key(outline));
                     let outline = glyph.transform() * outline.as_ref().clone();
                     self.ctx.stroke_path(&outline);
                 }

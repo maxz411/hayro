@@ -118,49 +118,90 @@ impl<'a> UntypedIter<'a> {
 }
 
 fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Operator<'a>> {
-    // Keeps the read position in a register; must be written back before calling out.
-    let mut cur = r.clone();
+    let data = r.data;
+    let len = data.len();
+    let mut pos = r.offset;
 
     loop {
-        cur.skip_white_spaces_and_comments();
-
-        let Some(first) = cur.peek_byte() else {
-            *r = cur;
-            return None;
-        };
-
-        if matches!(first, b'.' | b'+' | b'-' | b'0'..=b'9') {
-            let start = cur.offset();
-            match Number::read_simple(&mut cur) {
-                Some(number) => {
-                    if stack.push(Object::Number(number)).is_none() {
-                        *r = cur;
-                        return None;
-                    }
-                    continue;
+        while pos < len {
+            let b = data[pos];
+            if is_white_space_character(b) {
+                pos += 1;
+            } else if b == b'%' {
+                pos += 1;
+                while pos < len && data[pos] != b'\n' && data[pos] != b'\r' {
+                    pos += 1;
                 }
-                None => cur.jump(start),
+            } else {
+                break;
             }
+        }
+
+        if pos >= len {
+            r.offset = pos;
+            return None;
+        }
+
+        let first = data[pos];
+
+        if matches!(first, b'.' | b'+' | b'-' | b'0'..=b'9')
+            && let Some(number) = Number::read_simple_slice(data, &mut pos)
+        {
+            if stack.push(Object::Number(number)).is_none() {
+                r.offset = pos;
+                return None;
+            }
+            continue;
         }
 
         match first {
             b'.' | b'+' | b'-' | b'0'..=b'9' | b'/' | b'[' | b'<' | b'(' => {
-                *r = cur;
+                r.offset = pos;
                 read_operand(r, stack)?;
-                cur = r.clone();
+                pos = r.offset;
             }
             _ => {
-                *r = cur;
-                let Some(operator) = r.read_without_context::<Operator<'a>>() else {
+                let start = pos;
+                let mut escaped = false;
+                while pos < len {
+                    let b = data[pos];
+                    if !is_regular_character(b) {
+                        break;
+                    }
+                    escaped |= b == b'#';
+                    pos += 1;
+                }
+
+                if pos == start {
+                    r.offset = pos;
                     if skip_stray_token(r).is_some() {
-                        cur = r.clone();
+                        pos = r.offset;
                         continue;
                     }
-
                     r.jump_to_end();
                     return None;
+                }
+
+                let op_bytes = &data[start..pos];
+                let name = if escaped {
+                    match Name::new_escaped(op_bytes) {
+                        Some(name) => name,
+                        None => {
+                            r.offset = start;
+                            if skip_stray_token(r).is_some() {
+                                pos = r.offset;
+                                continue;
+                            }
+                            r.jump_to_end();
+                            return None;
+                        }
+                    }
+                } else {
+                    Name::new_unescaped(op_bytes)
                 };
 
+                r.offset = pos;
+                let operator = Operator(name);
                 if operator.as_ref() == b"BI" {
                     read_inline_image(r, stack)?;
                 }
@@ -357,8 +398,13 @@ impl<'a> TypedIter<'a> {
     }
 
     /// Return the next typed instruction.
+    #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<TypedInstruction<'_, 'a>> {
+        if let Some(op) = Self::try_next_fast(&mut self.untyped.reader) {
+            return Some(op);
+        }
+
         let op = self.untyped.next()?;
         // TODO: Explore whether dispatching can be made more efficient.
         match TypedInstruction::dispatch(&op) {
@@ -381,6 +427,255 @@ impl<'a> TypedIter<'a> {
                     Some(TypedInstruction::Fallback(op.operator))
                 }
             }
+        }
+    }
+
+    #[inline(always)]
+    fn try_next_fast<'b>(reader: &mut Reader<'a>) -> Option<TypedInstruction<'b, 'a>> {
+        use ops::*;
+
+        let data = reader.data;
+        let len = data.len();
+        let mut pos = reader.offset;
+
+        while pos < len {
+            let b = data[pos];
+            if b == b' ' || is_white_space_character(b) {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if pos >= len {
+            return None;
+        }
+
+        let first = data[pos];
+        // Fast path for 0-argument operators (avoids initializing `nums` array).
+        if !matches!(first, b'.' | b'+' | b'-' | b'0'..=b'9') {
+            if !is_regular_character(first) || first == b'#' {
+                return None;
+            }
+            let op_start = pos;
+            pos += 1;
+            if pos < len && is_regular_character(data[pos]) {
+                if data[pos] == b'#' {
+                    return None;
+                }
+                pos += 1;
+                if pos < len && is_regular_character(data[pos]) {
+                    return None;
+                }
+            }
+            let inst = match &data[op_start..pos] {
+                b"q" => TypedInstruction::SaveState(SaveState),
+                b"Q" => TypedInstruction::RestoreState(RestoreState),
+                b"S" => TypedInstruction::StrokePath(StrokePath),
+                b"s" => TypedInstruction::CloseAndStrokePath(CloseAndStrokePath),
+                b"f" => TypedInstruction::FillPathNonZero(FillPathNonZero),
+                b"F" => {
+                    TypedInstruction::FillPathNonZeroCompatibility(FillPathNonZeroCompatibility)
+                }
+                b"f*" => TypedInstruction::FillPathEvenOdd(FillPathEvenOdd),
+                b"h" => TypedInstruction::ClosePath(ClosePath),
+                b"n" => TypedInstruction::EndPath(EndPath),
+                b"W" => TypedInstruction::ClipNonZero(ClipNonZero),
+                b"W*" => TypedInstruction::ClipEvenOdd(ClipEvenOdd),
+                b"B" => TypedInstruction::FillAndStrokeNonZero(FillAndStrokeNonZero),
+                b"B*" => TypedInstruction::FillAndStrokeEvenOdd(FillAndStrokeEvenOdd),
+                b"b" => TypedInstruction::CloseFillAndStrokeNonZero(CloseFillAndStrokeNonZero),
+                b"b*" => TypedInstruction::CloseFillAndStrokeEvenOdd(CloseFillAndStrokeEvenOdd),
+                b"BT" => TypedInstruction::BeginText(BeginText),
+                b"ET" => TypedInstruction::EndText(EndText),
+                b"T*" => TypedInstruction::NextLineUsingLeading(NextLineUsingLeading),
+                _ => return None,
+            };
+            reader.offset = pos;
+            return Some(inst);
+        }
+
+        let mut nums = [Number::ZERO; 6];
+        nums[0] = Number::read_simple_slice(data, &mut pos)?;
+        let mut count = 1_usize;
+
+        loop {
+            while pos < len {
+                let b = data[pos];
+                if b == b' ' || is_white_space_character(b) {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if pos >= len {
+                return None;
+            }
+
+            let b = data[pos];
+            if matches!(b, b'.' | b'+' | b'-' | b'0'..=b'9') {
+                if count >= 6 {
+                    return None;
+                }
+                let num = Number::read_simple_slice(data, &mut pos)?;
+                nums[count] = num;
+                count += 1;
+                continue;
+            }
+
+            if !is_regular_character(b) || b == b'#' {
+                return None;
+            }
+
+            let op_start = pos;
+            pos += 1;
+            if pos < len && is_regular_character(data[pos]) {
+                if data[pos] == b'#' {
+                    return None;
+                }
+                pos += 1;
+                if pos < len && is_regular_character(data[pos]) {
+                    return None;
+                }
+            }
+
+            let op_bytes = &data[op_start..pos];
+            let inst = match op_bytes {
+                b"m" if count >= 2 => {
+                    let s = count - 2;
+                    TypedInstruction::MoveTo(MoveTo(nums[s], nums[s + 1]))
+                }
+                b"l" if count >= 2 => {
+                    let s = count - 2;
+                    TypedInstruction::LineTo(LineTo(nums[s], nums[s + 1]))
+                }
+                b"cm" if count >= 6 => TypedInstruction::Transform(Transform(
+                    nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+                )),
+                b"c" if count >= 6 => TypedInstruction::CubicTo(CubicTo(
+                    nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+                )),
+                b"re" if count >= 4 => {
+                    let s = count - 4;
+                    TypedInstruction::RectPath(RectPath(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                        nums[s + 3],
+                    ))
+                }
+                b"v" if count >= 4 => {
+                    let s = count - 4;
+                    TypedInstruction::CubicStartTo(CubicStartTo(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                        nums[s + 3],
+                    ))
+                }
+                b"y" if count >= 4 => {
+                    let s = count - 4;
+                    TypedInstruction::CubicEndTo(CubicEndTo(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                        nums[s + 3],
+                    ))
+                }
+                b"g" if count >= 1 => TypedInstruction::NonStrokeColorDeviceGray(
+                    NonStrokeColorDeviceGray(nums[count - 1]),
+                ),
+                b"G" if count >= 1 => {
+                    TypedInstruction::StrokeColorDeviceGray(StrokeColorDeviceGray(nums[count - 1]))
+                }
+                b"rg" if count >= 3 => {
+                    let s = count - 3;
+                    TypedInstruction::NonStrokeColorDeviceRgb(NonStrokeColorDeviceRgb(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                    ))
+                }
+                b"RG" if count >= 3 => {
+                    let s = count - 3;
+                    TypedInstruction::StrokeColorDeviceRgb(StrokeColorDeviceRgb(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                    ))
+                }
+                b"k" if count >= 4 => {
+                    let s = count - 4;
+                    TypedInstruction::NonStrokeColorCmyk(NonStrokeColorCmyk(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                        nums[s + 3],
+                    ))
+                }
+                b"K" if count >= 4 => {
+                    let s = count - 4;
+                    TypedInstruction::StrokeColorCmyk(StrokeColorCmyk(
+                        nums[s],
+                        nums[s + 1],
+                        nums[s + 2],
+                        nums[s + 3],
+                    ))
+                }
+                b"w" if count >= 1 => TypedInstruction::LineWidth(LineWidth(nums[count - 1])),
+                b"J" if count >= 1 => TypedInstruction::LineCap(LineCap(nums[count - 1])),
+                b"j" if count >= 1 => TypedInstruction::LineJoin(LineJoin(nums[count - 1])),
+                b"M" if count >= 1 => TypedInstruction::MiterLimit(MiterLimit(nums[count - 1])),
+                b"Td" if count >= 2 => {
+                    let s = count - 2;
+                    TypedInstruction::NextLine(NextLine(nums[s], nums[s + 1]))
+                }
+                b"TD" if count >= 2 => {
+                    let s = count - 2;
+                    TypedInstruction::NextLineAndSetLeading(NextLineAndSetLeading(
+                        nums[s],
+                        nums[s + 1],
+                    ))
+                }
+                b"Tm" if count >= 6 => TypedInstruction::SetTextMatrix(SetTextMatrix(
+                    nums[0], nums[1], nums[2], nums[3], nums[4], nums[5],
+                )),
+                b"Tc" if count >= 1 => {
+                    TypedInstruction::CharacterSpacing(CharacterSpacing(nums[count - 1]))
+                }
+                b"Tw" if count >= 1 => TypedInstruction::WordSpacing(WordSpacing(nums[count - 1])),
+                b"Tz" if count >= 1 => {
+                    TypedInstruction::HorizontalScaling(HorizontalScaling(nums[count - 1]))
+                }
+                b"TL" if count >= 1 => TypedInstruction::TextLeading(TextLeading(nums[count - 1])),
+                b"Tr" if count >= 1 => {
+                    TypedInstruction::TextRenderingMode(TextRenderingMode(nums[count - 1]))
+                }
+                b"Ts" if count >= 1 => TypedInstruction::TextRise(TextRise(nums[count - 1])),
+                b"q" => TypedInstruction::SaveState(SaveState),
+                b"Q" => TypedInstruction::RestoreState(RestoreState),
+                b"S" => TypedInstruction::StrokePath(StrokePath),
+                b"s" => TypedInstruction::CloseAndStrokePath(CloseAndStrokePath),
+                b"f" => TypedInstruction::FillPathNonZero(FillPathNonZero),
+                b"F" => {
+                    TypedInstruction::FillPathNonZeroCompatibility(FillPathNonZeroCompatibility)
+                }
+                b"f*" => TypedInstruction::FillPathEvenOdd(FillPathEvenOdd),
+                b"h" => TypedInstruction::ClosePath(ClosePath),
+                b"n" => TypedInstruction::EndPath(EndPath),
+                b"W" => TypedInstruction::ClipNonZero(ClipNonZero),
+                b"W*" => TypedInstruction::ClipEvenOdd(ClipEvenOdd),
+                b"B" => TypedInstruction::FillAndStrokeNonZero(FillAndStrokeNonZero),
+                b"B*" => TypedInstruction::FillAndStrokeEvenOdd(FillAndStrokeEvenOdd),
+                b"b" => TypedInstruction::CloseFillAndStrokeNonZero(CloseFillAndStrokeNonZero),
+                b"b*" => TypedInstruction::CloseFillAndStrokeEvenOdd(CloseFillAndStrokeEvenOdd),
+                b"BT" => TypedInstruction::BeginText(BeginText),
+                b"ET" => TypedInstruction::EndText(EndText),
+                b"T*" => TypedInstruction::NextLineUsingLeading(NextLineUsingLeading),
+                _ => return None,
+            };
+
+            reader.offset = pos;
+            return Some(inst);
         }
     }
 }
@@ -714,4 +1009,27 @@ mod macros {
     pub(crate) use op3;
     pub(crate) use op4;
     pub(crate) use op6;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TypedIter, UntypedIter};
+    use crate::content::ops::TypedInstruction;
+
+    #[test]
+    fn escaped_bi_inline_image_parsed_as_inline_image() {
+        let stream = b"B#49 /W 1 /H 1 /BPC 8 /CS /G ID \x7f EI 0 0 m";
+        let mut untyped = UntypedIter::new(stream);
+        let first = untyped.next().expect("expected inline image op");
+        assert_eq!(first.operator.as_ref(), b"BI");
+        assert_eq!(first.operands.len(), 1);
+
+        let mut typed = TypedIter::new(stream);
+        assert!(matches!(
+            typed.next(),
+            Some(TypedInstruction::InlineImage(_))
+        ));
+        assert!(matches!(typed.next(), Some(TypedInstruction::MoveTo(_))));
+        assert!(typed.next().is_none());
+    }
 }

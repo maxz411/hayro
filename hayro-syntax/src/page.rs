@@ -246,24 +246,24 @@ impl<'a> Page<'a> {
 
     /// Return the decoded content stream of the page.
     pub fn page_stream(&self) -> Option<&[u8]> {
-        let convert_single = |s: Stream<'_>| {
-            let data = s.decoded_data().ok()?;
-            Some(data.into_owned())
-        };
-
         self.page_streams
             .get_or_init(|| {
+                let convert_single = |s: Stream<'_>| {
+                    let data = s.decoded_data().ok()?;
+                    Some(data.into_owned())
+                };
+
                 if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
                     convert_single(stream)
                 } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
-                    let streams = array.filter_iter::<Stream<'_>>().flat_map(convert_single);
+                    let mut collected = Vec::new();
 
-                    let mut collected = vec![];
-
-                    for stream in streams {
-                        collected.extend(stream);
-                        // Streams must have at least one whitespace in-between.
-                        collected.push(b' ');
+                    for stream in array.filter_iter::<Stream<'_>>() {
+                        if let Ok(data) = stream.decoded_data() {
+                            collected.extend_from_slice(&data);
+                            // Streams must have at least one whitespace in-between.
+                            collected.push(b' ');
+                        }
                     }
 
                     Some(collected)

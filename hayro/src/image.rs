@@ -1,11 +1,10 @@
 use crate::Renderer;
+use crate::scale::FastDownscalePlan;
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
-use hayro_interpret::util::x_y_advances;
+use hayro_interpret::util::{image_decode_hint, x_y_advances};
 use hayro_interpret::{FillRule, ImageData, ImageDrawProps, LumaData, Paint, RgbData};
 use kurbo::{Affine, Rect};
-use pic_scale::{
-    ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
-};
+use pic_scale::{ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler};
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
@@ -91,6 +90,63 @@ impl Renderer<'_> {
             interpolate: alpha_data.interpolate,
         };
 
+        let (page_w, page_h) = (self.ctx.width(), self.ctx.height());
+        let page_area = u64::from(page_w) * u64::from(page_h);
+        if page_area >= 1_000_000
+            && !self.has_soft_mask
+            && self.ctx.blend_mode() == peniko::BlendMode::default()
+        {
+            let device_bbox = image_transform
+                .transform_rect_bbox(Rect::new(0.0, 0.0, img_width as f64, img_height as f64))
+                .inflate(2.0, 2.0)
+                .intersect(Rect::new(0.0, 0.0, f64::from(page_w), f64::from(page_h)));
+            let x0 = device_bbox.x0.floor().clamp(0.0, f64::from(page_w)) as u16;
+            let y0 = device_bbox.y0.floor().clamp(0.0, f64::from(page_h)) as u16;
+            let x1 = device_bbox.x1.ceil().clamp(0.0, f64::from(page_w)) as u16;
+            let y1 = device_bbox.y1.ceil().clamp(0.0, f64::from(page_h)) as u16;
+            let bw = x1.saturating_sub(x0);
+            let bh = y1.saturating_sub(y0);
+            if bw == 0 || bh == 0 {
+                return;
+            }
+
+            if u64::from(bw) * u64::from(bh) * 2 < page_area {
+                let shift = Affine::translate((-f64::from(x0), -f64::from(y0)));
+                let mut sub_ctx = self.child_context(bw, bh);
+                sub_ctx.set_aliasing_threshold(Some(1));
+                let mut sub_renderer = Renderer::new(&mut sub_ctx, self.global);
+                sub_renderer.in_type3_glyph = self.in_type3_glyph;
+                sub_renderer.ctx.push_layer(None, None, None, None, None);
+                sub_renderer.ctx.set_transform(shift * image_transform);
+                sub_renderer.draw_image(image_data, None);
+                sub_renderer.ctx.push_layer(
+                    None,
+                    Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
+                    None,
+                    None,
+                    None,
+                );
+                sub_renderer.ctx.set_transform(shift * mask_transform);
+                sub_renderer.draw_image(RenderImageData::Solid(mask_image), Some(alpha_data));
+                sub_renderer.ctx.pop_layer();
+                sub_renderer.ctx.pop_layer();
+                sub_renderer.ctx.flush();
+
+                let mut out_pix = Pixmap::new(bw, bh);
+                let mut resources = vello_cpu::Resources::default();
+                sub_renderer.ctx.render(&mut out_pix, &mut resources);
+
+                self.ctx.set_paint_transform(Affine::IDENTITY);
+                self.draw_pixmap(
+                    Arc::new(out_pix),
+                    ImageQuality::Low,
+                    Affine::translate((f64::from(x0), f64::from(y0))),
+                );
+                self.ctx.set_transform(image_transform);
+                return;
+            }
+        }
+
         self.ctx.push_layer(None, None, None, None, None);
         self.ctx.set_transform(image_transform);
         self.draw_image(image_data, None);
@@ -111,8 +167,9 @@ impl Renderer<'_> {
     }
 
     fn draw_image(&mut self, image_data: impl Into<RenderImageData>, alpha_data: Option<LumaData>) {
-        let image_data = image_data.into();
-        let cur_transform = *self.ctx.transform();
+        let mut image_data = image_data.into();
+        let mut alpha_data = alpha_data;
+        let mut cur_transform = *self.ctx.transform();
         let mut additional_transform = Affine::IDENTITY;
 
         let (x_scale, y_scale) = {
@@ -128,7 +185,8 @@ impl Renderer<'_> {
                 || a.height != img_height
                 || (a.interpolate || self.global.force_image_interpolation) != interpolate)
         {
-            return self.draw_image_with_alpha_mask(image_data, alpha_data.unwrap());
+            self.draw_image_with_alpha_mask(image_data, alpha_data.unwrap());
+            return;
         }
 
         let mut quality = if interpolate {
@@ -140,6 +198,9 @@ impl Renderer<'_> {
         let has_alpha = alpha_data.is_some();
         let mut may_have_transparency = has_alpha;
         let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+
+        // Crop large axis-aligned images to visible bounds without altering resampling phase.
+        let mut resize_subrect: Option<(usize, usize, usize, usize)> = None;
         let (new_width, new_height) = if needs_resize {
             let w = (img_width as f32 * x_scale)
                 .ceil()
@@ -157,6 +218,79 @@ impl Renderer<'_> {
             (img_width, img_height)
         };
 
+        if !self.in_type3_glyph && u64::from(img_width) * u64::from(img_height) >= 65_536 {
+            let [a, b, c, d, _, _] = cur_transform.as_coeffs();
+            let axis_aligned = (b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0)
+                || (a == 0.0 && d == 0.0 && b != 0.0 && c != 0.0);
+            if axis_aligned {
+                let mut vis = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(self.ctx.width()),
+                    f64::from(self.ctx.height()),
+                );
+                for r in self.clip_stack.iter().flatten() {
+                    vis = vis.intersect(r.abs());
+                }
+                if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                    return;
+                }
+                if !needs_resize {
+                    let src_rect = cur_transform
+                        .inverse()
+                        .transform_rect_bbox(vis.inflate(2.0, 2.0))
+                        .inflate(2.0, 2.0);
+                    let sx0 = src_rect.x0.floor().clamp(0.0, f64::from(img_width)) as u32;
+                    let sy0 = src_rect.y0.floor().clamp(0.0, f64::from(img_height)) as u32;
+                    let sx1 = src_rect.x1.ceil().clamp(0.0, f64::from(img_width)) as u32;
+                    let sy1 = src_rect.y1.ceil().clamp(0.0, f64::from(img_height)) as u32;
+                    if sx0 >= sx1 || sy0 >= sy1 {
+                        return;
+                    }
+                    let cw = sx1 - sx0;
+                    let ch = sy1 - sy0;
+                    if u64::from(cw) * u64::from(ch) * 4
+                        < u64::from(img_width) * u64::from(img_height) * 3
+                    {
+                        let ok = crop_render_image(&mut image_data, sx0, sy0, cw, ch)
+                            && match &mut alpha_data {
+                                Some(alpha) => crop_luma_data(alpha, sx0, sy0, cw, ch),
+                                None => true,
+                            };
+                        if ok {
+                            cur_transform *= Affine::translate((f64::from(sx0), f64::from(sy0)));
+                            img_width = cw;
+                            img_height = ch;
+                        }
+                    }
+                } else if interpolate {
+                    let out_to_dev = cur_transform
+                        * Affine::scale_non_uniform(
+                            f64::from(img_width) / f64::from(new_width),
+                            f64::from(img_height) / f64::from(new_height),
+                        );
+                    let dst_rect = out_to_dev
+                        .inverse()
+                        .transform_rect_bbox(vis.inflate(2.0, 2.0))
+                        .inflate(2.0, 2.0);
+                    let dx0 = dst_rect.x0.floor().clamp(0.0, f64::from(new_width)) as usize;
+                    let dy0 = dst_rect.y0.floor().clamp(0.0, f64::from(new_height)) as usize;
+                    let dx1 = dst_rect.x1.ceil().clamp(0.0, f64::from(new_width)) as usize;
+                    let dy1 = dst_rect.y1.ceil().clamp(0.0, f64::from(new_height)) as usize;
+                    if dx0 >= dx1 || dy0 >= dy1 {
+                        return;
+                    }
+                    let ow = dx1 - dx0;
+                    let oh = dy1 - dy0;
+                    if (ow as u64) * (oh as u64) * 4
+                        < u64::from(new_width) * u64::from(new_height) * 3
+                    {
+                        resize_subrect = Some((dx0, dy0, ow, oh));
+                    }
+                }
+            }
+        }
+
         let mut needs_premultiplication = has_alpha;
         let mut rgba_data = if matches!(&image_data, RenderImageData::Solid(_)) && has_alpha {
             let RenderImageData::Solid(solid) = image_data else {
@@ -167,29 +301,57 @@ impl Renderer<'_> {
             let alpha_data = if !needs_resize {
                 alpha.data
             } else {
-                let resized_alpha = resize_image_data(
+                let (resized_alpha, used_sub) = resize_image_data(
+                    self.global.level,
                     &self.global.scaler,
                     alpha.data,
                     img_width,
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                     ImagePixelFormat::Luma,
                 );
                 additional_transform = Affine::scale_non_uniform(
                     img_width as f64 / new_width as f64,
                     img_height as f64 / new_height as f64,
                 );
-                img_width = new_width;
-                img_height = new_height;
+                if let Some((dx0, dy0, ow, oh)) = used_sub {
+                    additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
+                    img_width = ow as u32;
+                    img_height = oh as u32;
+                } else {
+                    img_width = new_width;
+                    img_height = new_height;
+                }
                 resized_alpha
             };
 
+            // Fuse premultiplication directly into RGBA packing (avoids a full-buffer pass).
+            needs_premultiplication = false;
             let [r, g, b] = solid.color;
-            alpha_data
-                .iter()
-                .flat_map(|a| [r, g, b, *a])
-                .collect::<Vec<_>>()
+            let mut out = vec![0; alpha_data.len() * 4];
+            if r == 0 && g == 0 && b == 0 {
+                for (dst, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(&alpha_data) {
+                    *dst = [0, 0, 0, a];
+                }
+            } else if r == 255 && g == 255 && b == 255 {
+                for (dst, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(&alpha_data) {
+                    *dst = [a, a, a, a];
+                }
+            } else {
+                let (r16, g16, b16) = (u16::from(r), u16::from(g), u16::from(b));
+                for (dst, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(&alpha_data) {
+                    let a16 = u16::from(a);
+                    *dst = [
+                        div_255(r16 * a16) as u8,
+                        div_255(g16 * a16) as u8,
+                        div_255(b16 * a16) as u8,
+                        a,
+                    ];
+                }
+            }
+            out
         } else if matches!(&image_data, RenderImageData::Luma(_)) && !has_alpha {
             let RenderImageData::Luma(luma) = image_data else {
                 unreachable!()
@@ -198,21 +360,29 @@ impl Renderer<'_> {
             let luma_data = if !needs_resize {
                 luma.data
             } else {
-                let resized = resize_image_data(
+                let (resized, used_sub) = resize_image_data(
+                    self.global.level,
                     &self.global.scaler,
                     luma.data,
                     img_width,
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                     ImagePixelFormat::Luma,
                 );
                 additional_transform = Affine::scale_non_uniform(
                     img_width as f64 / new_width as f64,
                     img_height as f64 / new_height as f64,
                 );
-                img_width = new_width;
-                img_height = new_height;
+                if let Some((dx0, dy0, ow, oh)) = used_sub {
+                    additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
+                    img_width = ow as u32;
+                    img_height = oh as u32;
+                } else {
+                    img_width = new_width;
+                    img_height = new_height;
+                }
                 resized
             };
 
@@ -228,13 +398,19 @@ impl Renderer<'_> {
             let alpha = alpha_data.unwrap();
 
             if !needs_resize {
-                luma.data
-                    .iter()
+                let mut out = vec![0; luma.data.len() * 4];
+                for ((dst, &g), &a) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&luma.data)
                     .zip(&alpha.data)
-                    .flat_map(|(g, a)| [*g, *g, *g, *a])
-                    .collect::<Vec<_>>()
+                {
+                    *dst = [g, g, g, a];
+                }
+                out
             } else {
-                let resized = downscale_with_alpha::<1>(
+                let (resized, used_sub) = downscale_with_alpha::<1>(
                     self.global.level,
                     &self.global.scaler,
                     luma.data,
@@ -243,13 +419,20 @@ impl Renderer<'_> {
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                 );
                 additional_transform = Affine::scale_non_uniform(
                     img_width as f64 / new_width as f64,
                     img_height as f64 / new_height as f64,
                 );
-                img_width = new_width;
-                img_height = new_height;
+                if let Some((dx0, dy0, ow, oh)) = used_sub {
+                    additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
+                    img_width = ow as u32;
+                    img_height = oh as u32;
+                } else {
+                    img_width = new_width;
+                    img_height = new_height;
+                }
                 needs_premultiplication = false;
                 resized
             }
@@ -258,7 +441,7 @@ impl Renderer<'_> {
                 unreachable!()
             };
 
-            let resized = if let Some(alpha) = alpha_data {
+            let (resized, used_sub) = if let Some(alpha) = alpha_data {
                 needs_premultiplication = false;
                 downscale_with_alpha::<3>(
                     self.global.level,
@@ -269,30 +452,34 @@ impl Renderer<'_> {
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                 )
             } else {
-                let resized = resize_image_data(
+                let (resized, used_sub) = resize_image_data(
+                    self.global.level,
                     &self.global.scaler,
                     rgb.data,
                     img_width,
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                     ImagePixelFormat::Rgb,
                 );
-                resized
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                    .collect::<Vec<_>>()
+                (pack_rgb_opaque(&resized), used_sub)
             };
             additional_transform = Affine::scale_non_uniform(
                 img_width as f64 / new_width as f64,
                 img_height as f64 / new_height as f64,
             );
-            img_width = new_width;
-            img_height = new_height;
+            if let Some((dx0, dy0, ow, oh)) = used_sub {
+                additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
+                img_width = ow as u32;
+                img_height = oh as u32;
+            } else {
+                img_width = new_width;
+                img_height = new_height;
+            }
             resized
         } else {
             let (rgb_data, alpha_data) = match image_data {
@@ -313,19 +500,8 @@ impl Renderer<'_> {
             };
 
             let mut rgba_data = match alpha_data {
-                None => rgb_data
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                    .collect::<Vec<_>>(),
-                Some(alpha) => rgb_data
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(alpha)
-                    .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], a])
-                    .collect::<Vec<_>>(),
+                None => pack_rgb_opaque(&rgb_data),
+                Some(alpha) => pack_rgb_alpha(&rgb_data, &alpha),
             };
 
             if !needs_resize {
@@ -334,21 +510,29 @@ impl Renderer<'_> {
                 premultiply_rgba(self.global.level, &mut rgba_data);
 
                 needs_premultiplication = false;
-                let resized = resize_image_data(
+                let (resized, used_sub) = resize_image_data(
+                    self.global.level,
                     &self.global.scaler,
                     rgba_data,
                     img_width,
                     img_height,
                     new_width,
                     new_height,
+                    resize_subrect,
                     ImagePixelFormat::PremultipliedRgba,
                 );
                 additional_transform = Affine::scale_non_uniform(
                     img_width as f64 / new_width as f64,
                     img_height as f64 / new_height as f64,
                 );
-                img_width = new_width;
-                img_height = new_height;
+                if let Some((dx0, dy0, ow, oh)) = used_sub {
+                    additional_transform *= Affine::translate((dx0 as f64, dy0 as f64));
+                    img_width = ow as u32;
+                    img_height = oh as u32;
+                } else {
+                    img_width = new_width;
+                    img_height = new_height;
+                }
                 resized
             }
         };
@@ -359,16 +543,13 @@ impl Renderer<'_> {
 
         // Pad Type3 glyph images with transparent pixels so edge sampling doesn't make them look bold.
         if self.in_type3_glyph {
-            let mut padded_image = vec![];
-            padded_image.extend(vec![0; (4 * img_width as usize + 16) * 2]);
-
-            for row in rgba_data.chunks_exact(img_width as usize * 4) {
-                padded_image.extend([0; 8]);
-                padded_image.extend(row);
-                padded_image.extend([0; 8]);
+            let row_bytes = img_width as usize * 4;
+            let padded_row_bytes = row_bytes + 16;
+            let mut padded_image = vec![0; padded_row_bytes * (img_height as usize + 4)];
+            for (row_idx, row) in rgba_data.chunks_exact(row_bytes).enumerate() {
+                let dst_start = (row_idx + 2) * padded_row_bytes + 8;
+                padded_image[dst_start..dst_start + row_bytes].copy_from_slice(row);
             }
-
-            padded_image.extend(vec![0; (4 * img_width as usize + 16) * 2]);
             img_width += 4;
             img_height += 4;
             additional_transform *= Affine::translate((-2.0, -2.0));
@@ -377,7 +558,7 @@ impl Renderer<'_> {
             rgba_data = padded_image;
         }
 
-        let pixmap = Pixmap::from_parts(
+        let pixmap = Arc::new(Pixmap::from_parts(
             rgba_data,
             img_width as u16,
             img_height as u16,
@@ -385,13 +566,9 @@ impl Renderer<'_> {
                 may_have_transparency,
                 ..Default::default()
             },
-        );
+        ));
 
-        self.draw_pixmap(
-            Arc::new(pixmap),
-            quality,
-            cur_transform * additional_transform,
-        );
+        self.draw_pixmap(pixmap, quality, cur_transform * additional_transform);
     }
 
     fn draw_pixmap(&mut self, pixmap: Arc<Pixmap>, quality: ImageQuality, transform: Affine) {
@@ -427,9 +604,11 @@ impl Renderer<'_> {
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
 
+        let orig_w = image.width();
+        let orig_h = image.height();
+        let decode_hint = image_decode_hint(&transform, orig_w, orig_h);
         let (x, y) = x_y_advances(&transform);
-        let target_width = (x.length() * image.width() as f64).ceil() as u32;
-        let target_height = (y.length() * image.height() as f64).ceil() as u32;
+        let needs_resize_hint = (x.length() as f32) < 1.0 || (y.length() as f32) < 1.0;
 
         match image {
             hayro_interpret::Image::Stencil(s) => {
@@ -485,64 +664,171 @@ impl Renderer<'_> {
                                     stencil.width as f64,
                                     stencil.height as f64,
                                 );
+                                let page_rect =
+                                    Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+                                let clipped = transform
+                                    .transform_rect_bbox(stencil_rect)
+                                    .inflate(1.0, 1.0)
+                                    .intersect(page_rect);
+                                let x0 = clipped.x0.floor().clamp(0.0, f64::from(width)) as u16;
+                                let y0 = clipped.y0.floor().clamp(0.0, f64::from(height)) as u16;
+                                let x1 = clipped.x1.ceil().clamp(0.0, f64::from(width)) as u16;
+                                let y1 = clipped.y1.ceil().clamp(0.0, f64::from(height)) as u16;
+                                let bw = x1.saturating_sub(x0);
+                                let bh = y1.saturating_sub(y0);
+                                if bw == 0 || bh == 0 {
+                                    return;
+                                }
+
+                                let shift = Affine::translate((-f64::from(x0), -f64::from(y0)));
+                                let sub_transform = shift * transform;
+
                                 let mask_pix = {
-                                    let rgb_bytes = ImageData::Rgb(RgbData {
-                                        data: vec![
-                                            255;
-                                            stencil.width as usize
-                                                * stencil.height as usize
-                                                * 3
-                                        ],
+                                    let mask_solid = SolidColorImage {
+                                        color: [255, 255, 255],
                                         width: stencil.width,
                                         height: stencil.height,
                                         interpolate: stencil.interpolate,
-                                        scale_factors: stencil.scale_factors,
-                                    });
-                                    let mut ctx = self.child_context(width, height);
+                                    };
+                                    let mut ctx = self.child_context(bw, bh);
                                     let mut sub_renderer = Renderer::new(&mut ctx, self.global);
-                                    let mut sub_pix = Pixmap::new(width, height);
-                                    sub_renderer.ctx.set_transform(transform);
-                                    sub_renderer.draw_image(rgb_bytes, Some(stencil));
+                                    let mut sub_pix = Pixmap::new(bw, bh);
+                                    sub_renderer.ctx.set_transform(sub_transform);
+                                    sub_renderer.draw_image(
+                                        RenderImageData::Solid(mask_solid),
+                                        Some(stencil),
+                                    );
                                     sub_renderer.ctx.flush();
                                     let mut resources = vello_cpu::Resources::default();
                                     sub_renderer.ctx.render(&mut sub_pix, &mut resources);
                                     sub_pix
                                 };
 
-                                self.ctx.push_layer(
+                                let mut pat_ctx = self.child_context(bw, bh);
+                                pat_ctx.set_aliasing_threshold(Some(1));
+                                let mut pat_renderer = Renderer::new(&mut pat_ctx, self.global);
+                                pat_renderer.ctx.push_layer(
                                     None,
-                                    Some(self.ctx.blend_mode()),
+                                    None,
                                     None,
                                     Some(Mask::new_luminance(&mask_pix)),
                                     None,
                                 );
-                                self.ctx.set_transform(transform);
+                                pat_renderer.ctx.set_transform(sub_transform);
 
-                                let clip_path = self.set_paint(paint, || stencil_rect, false);
+                                // Translate pattern/tiling coordinates into the cropped sub-canvas.
+                                let shifted_paint = match paint {
+                                    Paint::Pattern(p) => {
+                                        let mut p = (**p).clone();
+                                        match &mut p {
+                                            hayro_interpret::pattern::Pattern::Shading(s) => {
+                                                s.matrix = shift * s.matrix;
+                                                if let Some(cp) = s.shading.clip_path.clone() {
+                                                    Arc::make_mut(&mut s.shading).clip_path =
+                                                        Some(shift * cp);
+                                                }
+                                            }
+                                            hayro_interpret::pattern::Pattern::Tiling(t) => {
+                                                t.matrix = shift * t.matrix;
+                                            }
+                                        }
+                                        Paint::Pattern(Box::new(p))
+                                    }
+                                    other => other.clone(),
+                                };
+                                let clip_path =
+                                    pat_renderer.set_paint(&shifted_paint, || stencil_rect, false);
                                 if let Some(clip_path) = clip_path.as_ref() {
-                                    self.push_clip_path_inner(clip_path, FillRule::NonZero);
+                                    pat_renderer.push_clip_path_inner(clip_path, FillRule::NonZero);
                                 }
-                                self.ctx.fill_rect(&stencil_rect);
+                                pat_renderer.ctx.fill_rect(&stencil_rect);
                                 if clip_path.is_some() {
-                                    self.ctx.pop_clip();
+                                    pat_renderer.ctx.pop_clip();
                                 }
+                                pat_renderer.ctx.pop_layer();
+                                pat_renderer.ctx.flush();
 
-                                self.ctx.pop_layer();
+                                let mut out_pix = Pixmap::new(bw, bh);
+                                let mut resources = vello_cpu::Resources::default();
+                                pat_renderer.ctx.render(&mut out_pix, &mut resources);
+
+                                self.ctx.set_paint_transform(Affine::IDENTITY);
+                                self.draw_pixmap(
+                                    Arc::new(out_pix),
+                                    ImageQuality::Low,
+                                    Affine::translate((f64::from(x0), f64::from(y0))),
+                                );
                             }
                         };
                     },
-                    Some((target_width, target_height)),
+                    decode_hint,
                 );
             }
             hayro_interpret::Image::Raster(r) => {
-                r.with_rgba(
-                    |image, alpha| {
+                let pre_crop = if !needs_resize_hint
+                    && !self.in_type3_glyph
+                    && !r.has_mask()
+                    && u64::from(orig_w) * u64::from(orig_h) >= 65_536
+                {
+                    let [a, b, c, d, _, _] = transform.as_coeffs();
+                    let axis_aligned = (b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0)
+                        || (a == 0.0 && d == 0.0 && b != 0.0 && c != 0.0);
+                    if axis_aligned {
+                        let mut vis = Rect::new(
+                            0.0,
+                            0.0,
+                            f64::from(self.ctx.width()),
+                            f64::from(self.ctx.height()),
+                        );
+                        for r in self.clip_stack.iter().flatten() {
+                            vis = vis.intersect(r.abs());
+                        }
+                        if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                            self.ctx
+                                .set_aliasing_threshold(self.global.aliasing_threshold);
+                            return;
+                        }
+                        let src_rect = transform
+                            .inverse()
+                            .transform_rect_bbox(vis.inflate(2.0, 2.0))
+                            .inflate(2.0, 2.0);
+                        let sx0 = src_rect.x0.floor().clamp(0.0, f64::from(orig_w)) as u32;
+                        let sy0 = src_rect.y0.floor().clamp(0.0, f64::from(orig_h)) as u32;
+                        let sx1 = src_rect.x1.ceil().clamp(0.0, f64::from(orig_w)) as u32;
+                        let sy1 = src_rect.y1.ceil().clamp(0.0, f64::from(orig_h)) as u32;
+                        if sx0 >= sx1 || sy0 >= sy1 {
+                            self.ctx
+                                .set_aliasing_threshold(self.global.aliasing_threshold);
+                            return;
+                        }
+                        let cw = sx1 - sx0;
+                        let ch = sy1 - sy0;
+                        if u64::from(cw) * u64::from(ch) * 4
+                            < u64::from(orig_w) * u64::from(orig_h) * 3
+                        {
+                            Some((sx0, sy0, cw, ch))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                r.with_rgba_cropped(
+                    |image, alpha, crop_origin| {
                         let (sx, sy) = image.scale_factors();
                         transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
+                        if let Some((ox, oy)) = crop_origin {
+                            transform *= Affine::translate((f64::from(ox), f64::from(oy)));
+                        }
                         self.ctx.set_transform(transform);
                         self.draw_image(image, alpha);
                     },
-                    Some((target_width, target_height)),
+                    decode_hint,
+                    pre_crop,
                 );
             }
         }
@@ -569,68 +855,193 @@ impl<S: Simd> Splat4thExt for u8x32<S> {
     }
 }
 
-fn resize_image_data(
-    scaler: &Scaler,
-    data: Vec<u8>,
-    src_width: u32,
-    src_height: u32,
-    new_width: u32,
-    new_height: u32,
-    pixel_format: ImagePixelFormat,
-) -> Vec<u8> {
-    match pixel_format {
-        ImagePixelFormat::Luma => resize_image_data_impl::<1>(
-            scaler,
-            data,
-            src_width,
-            src_height,
-            new_width,
-            new_height,
-            |scaler, source_size, target_size| {
-                scaler.plan_planar_resampling(source_size, target_size)
-            },
-        ),
-        ImagePixelFormat::Rgb => resize_image_data_impl::<3>(
-            scaler,
-            data,
-            src_width,
-            src_height,
-            new_width,
-            new_height,
-            |scaler, source_size, target_size| scaler.plan_rgb_resampling(source_size, target_size),
-        ),
-        ImagePixelFormat::PremultipliedRgba => resize_image_data_impl::<4>(
-            scaler,
-            data,
-            src_width,
-            src_height,
-            new_width,
-            new_height,
-            |scaler, source_size, target_size| {
-                scaler.plan_rgba_resampling(source_size, target_size, false)
-            },
-        ),
+fn pack_rgb_opaque(rgb: &[u8]) -> Vec<u8> {
+    let chunks = rgb.as_chunks::<3>().0;
+    let mut out = vec![0; chunks.len() * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if chunks.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb.par_chunks(CHUNK_PX * 3))
+            .for_each(|(dst_c, src_c)| {
+                for (dst, src) in dst_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_c.as_chunks::<3>().0)
+                {
+                    *dst = [src[0], src[1], src[2], 255];
+                }
+            });
+        return out;
+    }
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
+        *dst = [src[0], src[1], src[2], 255];
+    }
+    out
+}
+
+fn pack_rgb_alpha(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
+    let chunks = rgb.as_chunks::<3>().0;
+    let len = chunks.len().min(alpha.len());
+    let mut out = vec![0; len * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if len >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb[..len * 3].par_chunks(CHUNK_PX * 3))
+            .zip(alpha[..len].par_chunks(CHUNK_PX))
+            .for_each(|((dst_c, src_c), alp_c)| {
+                for ((dst, src), &a) in dst_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_c.as_chunks::<3>().0)
+                    .zip(alp_c)
+                {
+                    *dst = [src[0], src[1], src[2], a];
+                }
+            });
+        return out;
+    }
+    for ((dst, src), &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks).zip(alpha) {
+        *dst = [src[0], src[1], src[2], a];
+    }
+    out
+}
+
+fn crop_bytes(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+) -> Option<Vec<u8>> {
+    let src_stride = (width as usize).checked_mul(channels)?;
+    let expected = src_stride.checked_mul(height as usize)?;
+    if data.len() < expected {
+        return None;
+    }
+    let dst_stride = cw as usize * channels;
+    let x_off = x0 as usize * channels;
+    let mut out = Vec::with_capacity(dst_stride * ch as usize);
+    for row in y0 as usize..(y0 + ch) as usize {
+        let start = row * src_stride + x_off;
+        out.extend_from_slice(&data[start..start + dst_stride]);
+    }
+    Some(out)
+}
+
+fn crop_luma_data(luma: &mut LumaData, x0: u32, y0: u32, cw: u32, ch: u32) -> bool {
+    let Some(cropped) = crop_bytes(&luma.data, luma.width, luma.height, 1, x0, y0, cw, ch) else {
+        return false;
+    };
+    luma.data = cropped;
+    luma.width = cw;
+    luma.height = ch;
+    true
+}
+
+fn crop_render_image(img: &mut RenderImageData, x0: u32, y0: u32, cw: u32, ch: u32) -> bool {
+    match img {
+        RenderImageData::Rgb(rgb) => {
+            let Some(cropped) = crop_bytes(&rgb.data, rgb.width, rgb.height, 3, x0, y0, cw, ch)
+            else {
+                return false;
+            };
+            rgb.data = cropped;
+            rgb.width = cw;
+            rgb.height = ch;
+            true
+        }
+        RenderImageData::Luma(luma) => crop_luma_data(luma, x0, y0, cw, ch),
+        RenderImageData::Solid(solid) => {
+            solid.width = cw;
+            solid.height = ch;
+            true
+        }
     }
 }
 
-fn resize_image_data_impl<const N: usize>(
+type Subrect = (usize, usize, usize, usize);
+type ResizedResult = (Vec<u8>, Option<Subrect>);
+
+fn resize_image_data(
+    level: Level,
     scaler: &Scaler,
     data: Vec<u8>,
     src_width: u32,
     src_height: u32,
     new_width: u32,
     new_height: u32,
-    plan: impl FnOnce(&Scaler, ImageSize, ImageSize) -> Result<Arc<Resampling<u8, N>>, PicScaleError>,
-) -> Vec<u8> {
+    subrect: Option<Subrect>,
+    pixel_format: ImagePixelFormat,
+) -> ResizedResult {
+    if let Some(plan) = FastDownscalePlan::new(src_width, src_height, new_width, new_height) {
+        let out = if let Some((dx0, dy0, ow, oh)) = subrect {
+            match pixel_format {
+                ImagePixelFormat::Luma => {
+                    plan.resample_subrect::<1>(level, &data, dx0, dy0, ow, oh)
+                }
+                ImagePixelFormat::Rgb => plan.resample_subrect::<3>(level, &data, dx0, dy0, ow, oh),
+                ImagePixelFormat::PremultipliedRgba => {
+                    plan.resample_subrect::<4>(level, &data, dx0, dy0, ow, oh)
+                }
+            }
+        } else {
+            match pixel_format {
+                ImagePixelFormat::Luma => plan.resample::<1>(level, &data),
+                ImagePixelFormat::Rgb => plan.resample::<3>(level, &data),
+                ImagePixelFormat::PremultipliedRgba => plan.resample::<4>(level, &data),
+            }
+        };
+        return (out, subrect);
+    }
+
     let source_size = ImageSize::new(src_width as usize, src_height as usize);
     let target_size = ImageSize::new(new_width as usize, new_height as usize);
+    let out = match pixel_format {
+        ImagePixelFormat::Luma => {
+            let plan = scaler
+                .plan_planar_resampling(source_size, target_size)
+                .unwrap();
+            run_resampling::<1>(&*plan, &data, src_width, src_height, new_width, new_height)
+        }
+        ImagePixelFormat::Rgb => {
+            let plan = scaler
+                .plan_rgb_resampling(source_size, target_size)
+                .unwrap();
+            run_resampling::<3>(&*plan, &data, src_width, src_height, new_width, new_height)
+        }
+        ImagePixelFormat::PremultipliedRgba => {
+            let plan = scaler
+                .plan_rgba_resampling(source_size, target_size, false)
+                .unwrap();
+            run_resampling::<4>(&*plan, &data, src_width, src_height, new_width, new_height)
+        }
+    };
+    (out, None)
+}
+
+fn run_resampling<const N: usize>(
+    plan: &Resampling<u8, N>,
+    data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    new_width: u32,
+    new_height: u32,
+) -> Vec<u8> {
     let src =
-        ImageStore::<u8, N>::from_slice(&data, src_width as usize, src_height as usize).unwrap();
+        ImageStore::<u8, N>::from_slice(data, src_width as usize, src_height as usize).unwrap();
     let mut out = vec![0; new_width as usize * new_height as usize * N];
     let mut dst =
         ImageStoreMut::<u8, N>::from_slice(&mut out, new_width as usize, new_height as usize)
             .unwrap();
-    let plan = plan(scaler, source_size, target_size).unwrap();
     plan.resample(&src, &mut dst).unwrap();
     out
 }
@@ -644,7 +1055,58 @@ fn downscale_with_alpha<const N: usize>(
     src_height: u32,
     new_width: u32,
     new_height: u32,
-) -> Vec<u8> {
+    subrect: Option<Subrect>,
+) -> ResizedResult {
+    if let Some(plan) = FastDownscalePlan::new(src_width, src_height, new_width, new_height) {
+        if let Some((dx0, dy0, ow, oh)) = subrect {
+            let (sy0, sy1) = plan.source_row_range(dy0, dy0 + oh);
+            let p0 = sy0 * src_width as usize;
+            let p1 = sy1 * src_width as usize;
+            premultiply_with_alpha::<N>(level, &mut color[p0 * N..p1 * N], &alpha[p0..p1]);
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            let (resized_color, resized_alpha) = if ow * oh >= 65_536 {
+                rayon::join(
+                    || plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                    || plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+                )
+            } else {
+                (
+                    plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                    plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+                )
+            };
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            let (resized_color, resized_alpha) = (
+                plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+            );
+            return (
+                pack_premult_rgba::<N>(&resized_color, &resized_alpha),
+                subrect,
+            );
+        }
+        premultiply_with_alpha::<N>(level, &mut color, &alpha);
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let (resized_color, resized_alpha) =
+            if (new_width as usize) * (new_height as usize) >= 65_536 {
+                rayon::join(
+                    || plan.resample::<N>(level, &color),
+                    || plan.resample::<1>(level, &alpha),
+                )
+            } else {
+                (
+                    plan.resample::<N>(level, &color),
+                    plan.resample::<1>(level, &alpha),
+                )
+            };
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let (resized_color, resized_alpha) = (
+            plan.resample::<N>(level, &color),
+            plan.resample::<1>(level, &alpha),
+        );
+        return (pack_premult_rgba::<N>(&resized_color, &resized_alpha), None);
+    }
+
     premultiply_with_alpha::<N>(level, &mut color, &alpha);
 
     let color_format = if N == 1 {
@@ -652,39 +1114,89 @@ fn downscale_with_alpha<const N: usize>(
     } else {
         ImagePixelFormat::Rgb
     };
-    let color = resize_image_data(
+    let (color, _) = resize_image_data(
+        level,
         scaler,
         color,
         src_width,
         src_height,
         new_width,
         new_height,
+        None,
         color_format,
     );
-    let alpha = resize_image_data(
+    let (alpha, _) = resize_image_data(
+        level,
         scaler,
         alpha,
         src_width,
         src_height,
         new_width,
         new_height,
+        None,
         ImagePixelFormat::Luma,
     );
 
-    color
-        .as_chunks::<N>()
+    (pack_premult_rgba::<N>(&color, &alpha), None)
+}
+
+fn pack_premult_rgba<const N: usize>(color: &[u8], alpha: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; alpha.len() * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if alpha.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 32_768;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(color.par_chunks(CHUNK_PX * N))
+            .zip(alpha.par_chunks(CHUNK_PX))
+            .for_each(|((out_c, col_c), alp_c)| {
+                for ((dst, pixel), &a) in out_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(col_c.as_chunks::<N>().0)
+                    .zip(alp_c)
+                {
+                    *dst = match pixel.as_slice() {
+                        [g] => [*g, *g, *g, a],
+                        [r, g, b] => [*r, *g, *b, a],
+                        _ => unreachable!(),
+                    };
+                }
+            });
+        return out;
+    }
+    for ((dst, pixel), &a) in out
+        .as_chunks_mut::<4>()
         .0
-        .iter()
+        .iter_mut()
+        .zip(color.as_chunks::<N>().0)
         .zip(alpha)
-        .flat_map(|(pixel, a)| match pixel.as_slice() {
+    {
+        *dst = match pixel.as_slice() {
             [g] => [*g, *g, *g, a],
             [r, g, b] => [*r, *g, *b, a],
             _ => unreachable!(),
-        })
-        .collect()
+        };
+    }
+    out
 }
 
 fn premultiply_with_alpha<const N: usize>(level: Level, color: &mut [u8], alpha: &[u8]) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if alpha.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        color
+            .par_chunks_mut(CHUNK_PX * N)
+            .zip(alpha.par_chunks(CHUNK_PX))
+            .for_each(|(c, a)| premultiply_with_alpha_chunk::<N>(level, c, a));
+        return;
+    }
+    premultiply_with_alpha_chunk::<N>(level, color, alpha);
+}
+
+fn premultiply_with_alpha_chunk<const N: usize>(level: Level, color: &mut [u8], alpha: &[u8]) {
     let simd_pixels = alpha.len() / 32 * 32;
     let (simd_color, tail_color) = color.split_at_mut(simd_pixels * N);
     let (simd_alpha, tail_alpha) = alpha.split_at(simd_pixels);
@@ -761,6 +1273,18 @@ fn premultiply_with_alpha<const N: usize>(level: Level, color: &mut [u8], alpha:
 }
 
 fn premultiply_rgba(level: Level, data: &mut [u8]) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if data.len() >= 131_072 * 4 {
+        use rayon::prelude::*;
+        const CHUNK_BYTES: usize = 65_536 * 4;
+        data.par_chunks_mut(CHUNK_BYTES)
+            .for_each(|chunk| premultiply_rgba_chunk(level, chunk));
+        return;
+    }
+    premultiply_rgba_chunk(level, data);
+}
+
+fn premultiply_rgba_chunk(level: Level, data: &mut [u8]) {
     let simd_len = data.len() / 32 * 32;
     let (simd_data, tail) = data.split_at_mut(simd_len);
 

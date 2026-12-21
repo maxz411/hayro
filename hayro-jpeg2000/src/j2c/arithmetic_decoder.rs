@@ -1,4 +1,5 @@
 // INITDEC, BYTEIN and DECODE follow the T.88 Annex G variant.
+#[derive(Copy, Clone)]
 pub(crate) struct ArithmeticDecoder<'a> {
     data: &'a [u8],
     c: u32,
@@ -38,25 +39,21 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[inline(always)]
     fn read_byte(&mut self) {
-        if self.current_byte() == 0xff {
+        let b0 = self.current_byte();
+        if b0 == 0xff {
             let b1 = self.next_byte();
 
             if b1 > 0x8f {
                 self.shift_count = 8;
             } else {
                 self.base_pointer += 1;
-                self.c = self
-                    .c
-                    .wrapping_add(0xfe00)
-                    .wrapping_sub((self.current_byte() as u32) << 9);
+                self.c = self.c.wrapping_add(0xfe00).wrapping_sub((b1 as u32) << 9);
                 self.shift_count = 7;
             }
         } else {
             self.base_pointer += 1;
-            self.c = self
-                .c
-                .wrapping_add(0xff00)
-                .wrapping_sub((self.current_byte() as u32) << 8);
+            let next = self.current_byte();
+            self.c = self.c.wrapping_add(0xff00).wrapping_sub((next as u32) << 8);
             self.shift_count = 8;
         }
     }
@@ -77,37 +74,8 @@ impl<'a> ArithmeticDecoder<'a> {
     }
 
     #[inline(always)]
-    #[allow(unused, reason = "for reference")]
-    fn exchange_lps(&mut self, context: &mut ArithmeticDecoderContext, qe_entry: &QeData) -> u32 {
-        let cond = (self.a < qe_entry.qe) as u32;
-        let inv_cond = 1 - cond;
-
-        self.a = qe_entry.qe;
-        let d = context.mps() ^ inv_cond;
-        context.xor_mps(inv_cond & (qe_entry.switch as u32));
-        let cond_u8 = cond as u8;
-        let inv_cond_u8 = inv_cond as u8;
-        context.set_index(cond_u8 * qe_entry.nmps + inv_cond_u8 * qe_entry.nlps);
-
-        d
-    }
-
-    #[inline(always)]
-    #[allow(unused, reason = "for reference")]
-    fn exchange_mps(&mut self, context: &mut ArithmeticDecoderContext, qe_entry: &QeData) -> u32 {
-        let cond = (self.a < qe_entry.qe) as u32;
-        let inv_cond = 1 - cond;
-        let d = context.mps() ^ cond;
-        context.xor_mps(cond & (qe_entry.switch as u32));
-        let cond_u8 = cond as u8;
-        let inv_cond_u8 = inv_cond as u8;
-        context.set_index(cond_u8 * qe_entry.nlps + inv_cond_u8 * qe_entry.nmps);
-        d
-    }
-
-    #[inline(always)]
     pub(crate) fn decode(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
-        let qe_entry = &QE_TABLE[context.index() as usize];
+        let qe_entry = &QE_TABLE[(context.index() & 63) as usize];
 
         self.a -= qe_entry.qe;
 
@@ -134,6 +102,31 @@ impl<'a> ArithmeticDecoder<'a> {
         self.renormalize();
 
         d
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume_zero_flag_mps_run(
+        &mut self,
+        context: ArithmeticDecoderContext,
+        flags_slice: &[u32],
+    ) -> usize {
+        let qe = QE_TABLE[(context.index() & 63) as usize].qe;
+        let floor = ((self.c >> 16) + 1).max(0x8000);
+        let mut a = self.a;
+        let mut run = 0_usize;
+        for &f in flags_slice {
+            if f != 0 || a < floor + qe {
+                break;
+            }
+            a -= qe;
+            run += 1;
+        }
+        if run >= 2 {
+            self.a = a;
+            run
+        } else {
+            0
+        }
     }
 
     #[inline(always)]
@@ -196,6 +189,13 @@ struct QeData {
     switch: bool,
 }
 
+const DUMMY_QE: QeData = QeData {
+    qe: 0x5601,
+    nmps: 46,
+    nlps: 46,
+    switch: false,
+};
+
 macro_rules! qe {
     ($($qe:expr, $nmps:expr, $nlps:expr, $switch:expr),+ $(,)?) => {
         [
@@ -206,13 +206,17 @@ macro_rules! qe {
                     nlps: $nlps,
                     switch: $switch,
                 }
-            ),+
+            ),+,
+            DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE,
+            DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE,
+            DUMMY_QE,
         ]
     };
 }
 
+// 64 entries so `& 63` eliminates bounds checks in `decode`.
 #[rustfmt::skip]
-static QE_TABLE: [QeData; 47] = qe!(
+static QE_TABLE: [QeData; 64] = qe!(
     0x5601, 1, 1, true,
     0x3401, 2, 6, false,
     0x1801, 3, 9, false,

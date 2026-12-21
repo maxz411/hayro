@@ -20,11 +20,16 @@ pic-scale = { workspace = true, features = ["neon", "sse", "avx"] }
 rustc-hash = { workspace = true }
 fearless_simd = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
 [features]
-default = ["embed-fonts", "embed-cmaps"]
+default = ["embed-fonts", "embed-cmaps", "parallel"]
 embed-fonts = ["hayro-interpret/embed-fonts"]
 # Embed the 61 predefined cmaps into the binary. Adds about ~250KB of brotli-encoded data.
 embed-cmaps = ["hayro-interpret/embed-cmaps"]
+# Enable multi-threaded rendering helpers on native targets.
+parallel = ["dep:rayon", "hayro-interpret/parallel"]
 
 [lints]
 workspace = true

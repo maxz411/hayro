@@ -21,15 +21,20 @@ siphasher = { workspace = true }
 bitflags = { workspace = true }
 rustc-hash = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
 [dev-dependencies]
 image = { workspace = true, features = ["png"] }
 
 [features]
-default = ["embed-fonts", "embed-cmaps"]
+default = ["embed-fonts", "embed-cmaps", "parallel"]
 # Embed a light-weight set of fonts (around 240KB) that can be used as a substitute for the 14 PDF standard fonts.
 embed-fonts = ["hayro-font/embed-fonts"]
 # Embed the 61 predefined cmaps into the binary. Adds about ~250KB of brotli-encoded data.
 embed-cmaps = ["hayro-cmap/embed-cmaps"]
+# Enable multi-threaded color conversion and decoding on native targets.
+parallel = ["dep:rayon", "hayro-syntax/parallel"]
 
 [lints]
 workspace = true

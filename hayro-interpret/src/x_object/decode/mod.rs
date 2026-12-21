@@ -1,7 +1,7 @@
 mod image;
 mod mask;
 
-pub(crate) use image::{DecodedImage, decode_image};
+pub(crate) use image::{DecodedImage, decode_image, decode_image_cropped};
 pub(crate) use mask::{DecodedMask, decode_mask};
 
 use crate::InterpreterWarning;
@@ -25,6 +25,23 @@ struct DecodeContext<'a> {
     decode_arr: SmallVec<[(f32, f32); 4]>,
 }
 
+pub(super) fn smask_has_matte(dict: &hayro_syntax::object::Dict<'_>) -> bool {
+    dict.get::<hayro_syntax::object::Stream<'_>>(SMASK)
+        .and_then(|s| s.dict().get::<Array<'_>>(MATTE))
+        .is_some()
+}
+
+pub(super) fn mask_target_dimension(
+    dict: &hayro_syntax::object::Dict<'_>,
+    target_dimension: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if smask_has_matte(dict) {
+        None
+    } else {
+        target_dimension
+    }
+}
+
 fn decode_context<'a>(
     obj: &ImageXObject<'a>,
     target_dimension: Option<(u32, u32)>,
@@ -36,11 +53,17 @@ fn decode_context<'a>(
     let color_space = obj.color_space.clone();
     let is_indexed = obj.color_space.as_ref().is_some_and(|cs| cs.is_indexed());
 
+    let has_exact_res_mask = dict.get::<Array<'_>>(MASK).is_some() || smask_has_matte(dict);
+
     let decode_params = ImageDecodeParams {
         is_indexed,
         bpc: dict_bpc,
         num_components: color_space.as_ref().map(|c| c.num_components()),
-        target_dimension,
+        target_dimension: if has_exact_res_mask {
+            None
+        } else {
+            target_dimension
+        },
         width: obj.width(),
         height: obj.height(),
     };

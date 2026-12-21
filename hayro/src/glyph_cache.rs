@@ -11,11 +11,12 @@ use vello_cpu::{Image, ImageSource, PixelMetadata, Pixmap, Tint, TintMode};
 const SUBPIXEL_STEPS: f64 = 4.0;
 const MAX_CACHED_SIZE: f64 = 128.0;
 
+pub(crate) type OutlineGlyphKey = (u128, u32);
 pub(crate) type GlyphCache = FxHashMap<GlyphKey, Option<Arc<CachedGlyph>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphKey {
-    glyph: u128,
+    glyph: OutlineGlyphKey,
     hinted: bool,
     linear: [u64; 4],
     subpixel: u8,
@@ -28,14 +29,12 @@ pub(crate) struct CachedGlyph {
 }
 
 impl Renderer<'_> {
-    pub(crate) fn fill_cached_glyph(
-        &mut self,
-        glyph: u128,
-        hinted: bool,
-        outline: &BezPath,
+    pub(crate) fn lookup_cached_glyph(
+        &self,
+        glyph: OutlineGlyphKey,
+        want_hint: bool,
         transform: Affine,
-        color: AlphaColor<Srgb>,
-    ) -> bool {
+    ) -> (GlyphKey, i32, i32, Option<Option<Arc<CachedGlyph>>>) {
         let [a, b, c, d, e, f] = transform.as_coeffs();
         let steps = (e * SUBPIXEL_STEPS).round() as i64;
         let x = steps.div_euclid(SUBPIXEL_STEPS as i64) as i32;
@@ -43,39 +42,37 @@ impl Renderer<'_> {
         let y = f.round() as i32;
         let key = GlyphKey {
             glyph,
-            hinted,
+            hinted: want_hint,
             linear: [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()],
             subpixel,
         };
-
         let cached = self.global.glyph_cache.borrow().get(&key).cloned();
-        let cached = match cached {
-            Some(cached) => cached,
-            None => {
-                let offset = f64::from(subpixel) / SUBPIXEL_STEPS;
-                let Some(rasterized) = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))
-                else {
-                    return false;
-                };
-                let rasterized = rasterized.map(Arc::new);
-                self.global
-                    .glyph_cache
-                    .borrow_mut()
-                    .insert(key, rasterized.clone());
-                rasterized
-            }
-        };
+        (key, x, y, cached)
+    }
 
-        let Some(cached) = cached else {
-            return true;
-        };
+    pub(crate) fn insert_cached_glyph(
+        &mut self,
+        key: GlyphKey,
+        outline: &BezPath,
+        transform: Affine,
+    ) -> Option<Option<Arc<CachedGlyph>>> {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let offset = f64::from(key.subpixel) / SUBPIXEL_STEPS;
+        let rasterized = rasterize(outline, Affine::new([a, b, c, d, offset, 0.0]))?;
+        let rasterized = rasterized.map(Arc::new);
+        self.global
+            .glyph_cache
+            .borrow_mut()
+            .insert(key, rasterized.clone());
+        Some(rasterized)
+    }
 
+    pub(crate) fn draw_cached_glyph(&mut self, cached: &CachedGlyph, x: i32, y: i32) {
         let (width, height) = (cached.pixmap.width(), cached.pixmap.height());
         self.ctx.set_transform(Affine::translate((
             f64::from(x) + f64::from(cached.x),
             f64::from(y) + f64::from(cached.y),
         )));
-        self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_paint(Image {
             image: ImageSource::Pixmap(cached.pixmap.clone()),
             sampler: ImageSampler {
@@ -85,21 +82,16 @@ impl Renderer<'_> {
                 alpha: 1.0,
             },
         });
-        let tint = color != BLACK;
-        if tint {
-            self.ctx.set_tint(Some(Tint {
-                color,
-                mode: TintMode::AlphaMask,
-            }));
-        }
         self.ctx
             .fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
-        if tint {
-            self.ctx.set_tint(None);
-        }
-
-        true
     }
+}
+
+pub(crate) fn glyph_tint(color: AlphaColor<Srgb>) -> Option<Tint> {
+    (color != BLACK).then_some(Tint {
+        color,
+        mode: TintMode::AlphaMask,
+    })
 }
 
 fn rasterize(outline: &BezPath, transform: Affine) -> Option<Option<CachedGlyph>> {

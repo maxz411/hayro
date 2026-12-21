@@ -1,5 +1,8 @@
 use super::mask::decode_mask;
-use super::{DecodeContext, decode_context, decode_u8_samples, fix_image_length, unpack_samples};
+use super::{
+    DecodeContext, decode_context, decode_u8_samples, fix_image_length, mask_target_dimension,
+    unpack_samples,
+};
 use crate::color::{ColorComponents, ToLuma, ToRgb};
 use crate::interpret::state::ActiveTransferFunction;
 use crate::x_object::image::ImageXObject;
@@ -17,19 +20,79 @@ pub(crate) fn decode_image(
     obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
 ) -> Option<DecodedImage> {
-    ImageDecoder::new(obj, target_dimension)?.decode()
+    decode_image_cropped(obj, target_dimension, None).map(|(img, _)| img)
+}
+
+pub(crate) fn decode_image_cropped(
+    obj: &ImageXObject<'_>,
+    target_dimension: Option<(u32, u32)>,
+    source_crop: Option<(u32, u32, u32, u32)>,
+) -> Option<(DecodedImage, Option<(u32, u32)>)> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if u64::from(obj.width()) * u64::from(obj.height()) >= 131_072 {
+        let dict = obj.stream.dict();
+        let has_smask_in_data = dict.get::<u8>(SMASK_IN_DATA) == Some(1);
+        if !has_smask_in_data
+            && let Some(s_mask) = dict
+                .get::<Stream<'_>>(SMASK)
+                .or_else(|| dict.get::<Stream<'_>>(MASK))
+            && let Some(mask_obj) = ImageXObject::new_mask(&s_mask, &obj.warning_sink, &obj.cache)
+        {
+            let mask_target = mask_target_dimension(dict, target_dimension);
+            type MainDecodeResult<'b> = (ImageData, DecodeContext<'b>, Option<(u32, u32)>);
+            let (main_res, mask_res) = rayon::join(
+                || -> Option<MainDecodeResult<'_>> {
+                    let mut decoder = ImageDecoder::new(obj, target_dimension, source_crop)?;
+                    let image = decoder.decode_image()?;
+                    Some((image, decoder.ctx, decoder.applied_crop_origin))
+                },
+                || decode_mask(&mask_obj, mask_target).map(|decoded| decoded.luma),
+            );
+            let (mut image, ctx, applied_crop_origin) = main_res?;
+            if let Some(alpha) = mask_res {
+                if let Some(sm) = dict.get::<Stream<'_>>(SMASK)
+                    && let Some(matte) = sm.dict().get::<ColorComponents>(MATTE)
+                    && matte.len() == ctx.color_space.num_components() as usize
+                    && alpha.width == ctx.width
+                    && alpha.height == ctx.height
+                {
+                    let mut matte_rgb = [0_u8; 3];
+                    ctx.color_space.convert_values(&matte, &mut matte_rgb);
+                    unpremultiply(&mut image, &alpha.data, &matte_rgb);
+                }
+                return Some((
+                    DecodedImage {
+                        image,
+                        alpha: Some(alpha),
+                    },
+                    applied_crop_origin,
+                ));
+            }
+            return Some((DecodedImage { image, alpha: None }, applied_crop_origin));
+        }
+    }
+
+    let mut decoder = ImageDecoder::new(obj, target_dimension, source_crop)?;
+    let image = decoder.decode()?;
+    Some((image, decoder.applied_crop_origin))
 }
 
 struct ImageDecoder<'a, 'b> {
     obj: &'a ImageXObject<'b>,
     ctx: DecodeContext<'b>,
     target_dimension: Option<(u32, u32)>,
+    source_crop: Option<(u32, u32, u32, u32)>,
+    applied_crop_origin: Option<(u32, u32)>,
     color_key_mask: Option<SmallVec<[u16; 4]>>,
     decoded_color_key_mask: Option<LumaData>,
 }
 
 impl<'a, 'b> ImageDecoder<'a, 'b> {
-    fn new(obj: &'a ImageXObject<'b>, target_dimension: Option<(u32, u32)>) -> Option<Self> {
+    fn new(
+        obj: &'a ImageXObject<'b>,
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<Self> {
         let ctx = decode_context(obj, target_dimension)?;
         let color_key_mask = obj.stream.dict().get::<SmallVec<[u16; 4]>>(MASK);
 
@@ -37,12 +100,14 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             obj,
             ctx,
             target_dimension,
+            source_crop,
+            applied_crop_origin: None,
             color_key_mask,
             decoded_color_key_mask: None,
         })
     }
 
-    fn decode(mut self) -> Option<DecodedImage> {
+    fn decode(&mut self) -> Option<DecodedImage> {
         let mut image = self.decode_image()?;
         let alpha = self.decode_alpha(&mut image);
 
@@ -126,6 +191,36 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
 
             components
         };
+
+        if let Some((x0, y0, cw, ch)) = self.source_crop
+            && !self.obj.has_mask()
+            && self.color_key_mask.is_none()
+            && self.ctx.scale_factors == (1.0, 1.0)
+            && self.ctx.width == self.obj.width()
+            && self.ctx.height == self.obj.height()
+            && let Some(x1) = x0.checked_add(cw)
+            && let Some(y1) = y0.checked_add(ch)
+            && x1 <= self.ctx.width
+            && y1 <= self.ctx.height
+            && cw > 0
+            && ch > 0
+            && let Some(src_stride) = (self.ctx.width as usize).checked_mul(num_components)
+            && let Some(dst_stride) = (cw as usize).checked_mul(num_components)
+            && let Some(x_off) = (x0 as usize).checked_mul(num_components)
+            && let Some(src_len) = src_stride.checked_mul(self.ctx.height as usize)
+            && let Some(dst_len) = dst_stride.checked_mul(ch as usize)
+            && components.len() >= src_len
+        {
+            let mut cropped = Vec::with_capacity(dst_len);
+            for row in y0 as usize..y1 as usize {
+                let start = row * src_stride + x_off;
+                cropped.extend_from_slice(&components[start..start + dst_stride]);
+            }
+            components = cropped;
+            self.ctx.width = cw;
+            self.ctx.height = ch;
+            self.applied_crop_origin = Some((x0, y0));
+        }
 
         if self
             .obj
@@ -217,7 +312,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         {
             let obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
 
-            decode_mask(&obj, self.target_dimension).map(|decoded| decoded.luma)
+            decode_mask(&obj, mask_target_dimension(dict, self.target_dimension))
+                .map(|decoded| decoded.luma)
         } else if self.color_key_mask.is_some() {
             self.decoded_color_key_mask
                 .take()
@@ -240,7 +336,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
         let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
-        let alpha = decode_mask(&mask_obj, self.target_dimension)?.luma;
+        // Match `decode_context`: decode at full resolution when `/Matte` applies so
+        // unpremultiplication sees identical dimensions.
+        let alpha = decode_mask(&mask_obj, None)?.luma;
 
         Some((alpha, matte_rgb))
     }

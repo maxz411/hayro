@@ -35,7 +35,6 @@ use outline::OutlineFont;
 use program::FontProgram;
 use rustc_hash::FxHashMap;
 use skrifa::ScalerFont;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt::Debug;
 use std::ops::Deref;
@@ -343,6 +342,15 @@ impl OutlineGlyph {
             program: self.program.clone(),
             glyph: (!self.hidden).then_some(self.id),
         }
+    }
+
+    /// Return a fast cache key for the glyph outline.
+    #[inline]
+    pub fn cache_key(&self) -> (u128, Option<GlyphId>) {
+        (
+            self.program.content_hash(),
+            (!self.hidden).then_some(self.id),
+        )
     }
 
     /// Returns the Unicode code point for this glyph, if available.
@@ -751,18 +759,17 @@ pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
 }
 
 pub(crate) fn read_to_unicode(dict: &Dict<'_>, cmap_resolver: &CMapResolverFn) -> Option<CMap> {
-    dict.get::<Stream<'_>>(TO_UNICODE)
-        .and_then(|s| s.decoded_data().ok())
-        // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
-        .or_else(|| {
-            dict.get::<Name<'_>>(TO_UNICODE)
-                .and_then(|name| (cmap_resolver)(CMapName::from_bytes(name.as_ref())))
-                .map(|d| Cow::Owned(d.to_vec()))
-        })
-        .and_then(|data| {
-            let cmap_resolver = cmap_resolver.clone();
-            CMap::parse(&data, move |name| (cmap_resolver)(name))
-        })
+    if let Some(stream) = dict.get::<Stream<'_>>(TO_UNICODE) {
+        let data = stream.decoded_data().ok()?;
+        let resolver = cmap_resolver.clone();
+        return CMap::parse(&data, move |n| (resolver)(n));
+    }
+
+    // Some PDFs name a predefined CMap such as `Identity-H` as `ToUnicode` (PDFJS-11915).
+    let name = dict.get::<Name<'_>>(TO_UNICODE)?;
+    let data = (cmap_resolver)(CMapName::from_bytes(name.as_ref()))?;
+    let resolver = cmap_resolver.clone();
+    CMap::parse(data, move |n| (resolver)(n))
 }
 
 pub(crate) fn normalized_glyph_name(mut name: &str) -> &str {

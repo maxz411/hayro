@@ -103,7 +103,15 @@ pub fn interpret_page<'a>(
     let render_content = context.settings.render_content;
 
     if render_content.contains(RenderContent::PAGE) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if device.predecode_images() {
+            predecode_page_images(page, resources, context);
+        }
+
         interpret(page.typed_operations(), resources, context, device);
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        context.predecoded_images.clear();
     }
 
     if render_content.contains(RenderContent::ANNOTATIONS)
@@ -113,6 +121,276 @@ pub fn interpret_page<'a>(
             interpret_annotation(&annot, resources, context, device);
         }
     }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn estimate_decoded_image_bytes(img: &ImageXObject<'_>) -> Option<u64> {
+    use hayro_syntax::object::dict::keys::{H, HEIGHT, MASK, SMASK, SMASK_IN_DATA, W, WIDTH};
+
+    let pixels = u64::from(img.width()).checked_mul(u64::from(img.height()))?;
+    // Decoded `ImageData` is either RGB (3 Bpp) or Luma (1 Bpp).
+    let main_bytes = pixels.checked_mul(3)?;
+    let dict = img.stream().dict();
+
+    let mask_stream_bytes = |stream: &Stream<'_>| -> Option<u64> {
+        let mask_dict = stream.dict();
+        let mw = mask_dict
+            .get::<u32>(W)
+            .or_else(|| mask_dict.get::<u32>(WIDTH))?;
+        let mh = mask_dict
+            .get::<u32>(H)
+            .or_else(|| mask_dict.get::<u32>(HEIGHT))?;
+        if mw == 0 || mh == 0 {
+            return None;
+        }
+        u64::from(mw).checked_mul(u64::from(mh))
+    };
+
+    let mask_bytes = if dict.get::<u8>(SMASK_IN_DATA) == Some(1) {
+        if let Some(smask) = dict.get::<Stream<'_>>(SMASK) {
+            // `resolve_matte` decodes `/SMask` ahead of `SMaskInData` when `/Matte` applies.
+            mask_stream_bytes(&smask)?.max(pixels)
+        } else if dict.contains_key(SMASK) {
+            return None;
+        } else {
+            pixels
+        }
+    } else if let Some(mask_stream) = dict
+        .get::<Stream<'_>>(SMASK)
+        .or_else(|| dict.get::<Stream<'_>>(MASK))
+    {
+        mask_stream_bytes(&mask_stream)?
+    } else if dict.get::<Array<'_>>(MASK).is_some() {
+        pixels
+    } else if dict.contains_key(SMASK) || dict.contains_key(MASK) {
+        // Unresolved or non-standard mask entry: size cannot be bounded.
+        return None;
+    } else {
+        0
+    };
+
+    main_bytes.checked_add(mask_bytes)
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn predecode_page_images<'a>(
+    page: &Page<'a>,
+    resources: &Resources<'a>,
+    context: &mut Context<'a>,
+) {
+    use crate::CacheKey;
+    use crate::convert::convert_transform;
+    use crate::util::image_decode_hint;
+    use hayro_syntax::object::dict::keys::{IM, IMAGE, IMAGE_MASK, SUBTYPE, TR, TR2};
+    use rayon::prelude::*;
+    use std::ops::Deref;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Budget counts retained decoded pixel bytes; transient decoder workspace during
+    // decode is not counted, and results exceeding their reservation are dropped below.
+    const MAX_PREDECODE_BYTES: u64 = 64 * 1024 * 1024;
+
+    if !context.ocg_state.is_visible() || resources.x_objects.len() < 2 {
+        return;
+    }
+    let Some(raw_stream) = page.page_stream() else {
+        return;
+    };
+    if raw_stream.len() > 262_144 {
+        return;
+    }
+    // Skip if any ExtGState defines a transfer function that could alter image decoding.
+    for (name, _) in resources.ext_g_states.entries() {
+        if let Some(gs) = resources.ext_g_states.get::<Dict<'_>>(name)
+            && (gs.contains_key(TR) || gs.contains_key(TR2))
+        {
+            return;
+        }
+    }
+
+    let page_bbox = context.bbox();
+    let mut ctm = context.ctm();
+    let mut ctm_stack: Vec<Affine> = Vec::with_capacity(16);
+    let mut ocg_state = context.ocg_state.clone();
+    struct PredecodeJob<'a> {
+        cache_key: u128,
+        hint: Option<(u32, u32)>,
+        reserved_bytes: u64,
+        img: ImageXObject<'a>,
+    }
+
+    let mut seen = rustc_hash::FxHashSet::<(u128, Option<(u32, u32)>)>::default();
+    let mut jobs: Vec<PredecodeJob<'a>> = Vec::new();
+    let mut total_pixels: u64 = 0;
+    let mut estimated_bytes: u64 = 0;
+    let silent_warning_sink: WarningSinkFn = Arc::new(|_| {});
+
+    let mut ops = page.typed_operations();
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => {
+                ctm_stack.push(ctm);
+            }
+            TypedInstruction::RestoreState(_) => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
+            TypedInstruction::Transform(t) => {
+                ctm *= convert_transform(t);
+            }
+            TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                let oc = bdc
+                    .1
+                    .clone()
+                    .into_name()
+                    .and_then(|name| {
+                        let r = resources.properties.get_ref(name.as_ref())?;
+                        let d = resources
+                            .properties
+                            .get::<Dict<'_>>(name)
+                            .unwrap_or_default();
+                        Some((d, r))
+                    })
+                    .or_else(|| {
+                        let (props, _) = dict_or_stream(bdc.1)?;
+                        let r = props.get_ref(OC)?;
+                        let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
+                        Some((d, r))
+                    });
+
+                if let Some((dict, oc_ref)) = oc {
+                    ocg_state.begin_ocg(&dict, oc_ref.into());
+                } else {
+                    ocg_state.begin_marked_content();
+                }
+            }
+            TypedInstruction::BeginMarkedContent(_) => {
+                ocg_state.begin_marked_content();
+            }
+            TypedInstruction::EndMarkedContent(_) => {
+                ocg_state.end_marked_content();
+            }
+            TypedInstruction::XObject(x) => {
+                if !ocg_state.is_visible() {
+                    continue;
+                }
+                let Some(stream) = resources.get_x_object(x.0) else {
+                    continue;
+                };
+                let dict = stream.dict();
+                let is_image = dict
+                    .get::<Name<'_>>(SUBTYPE)
+                    .is_some_and(|n| n.deref() == IMAGE);
+                if !is_image {
+                    continue;
+                }
+                let is_stencil = dict
+                    .get::<bool>(IM)
+                    .or_else(|| dict.get::<bool>(IMAGE_MASK))
+                    .unwrap_or(false);
+                if is_stencil {
+                    continue;
+                }
+                if let Some(oc_dict) = dict.get::<Dict<'_>>(OC) {
+                    if let Some(oc_ref) = dict.get_ref(OC) {
+                        ocg_state.begin_ocg(&oc_dict, oc_ref.into());
+                    } else {
+                        ocg_state.begin_ocmd(&oc_dict);
+                    }
+                    let visible = ocg_state.is_visible();
+                    ocg_state.end_marked_content();
+                    if !visible {
+                        continue;
+                    }
+                }
+                let object_cache = context.interpreter_cache.object_cache.clone();
+                let Some(img) = ImageXObject::new(
+                    &stream,
+                    |cs_name| context.get_color_space_with_key(resources, cs_name),
+                    &silent_warning_sink,
+                    &object_cache,
+                    None,
+                ) else {
+                    continue;
+                };
+                let w = img.width() as f64;
+                let h = img.height() as f64;
+                let img_transform = ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
+                let bbox = img_transform.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w, h));
+                if !bbox.overlaps(page_bbox) {
+                    continue;
+                }
+                let hint = image_decode_hint(&img_transform, img.width(), img.height());
+                let key = (img.cache_key(), hint);
+                if seen.contains(&key) {
+                    continue;
+                }
+                let Some(img_bytes) = estimate_decoded_image_bytes(&img) else {
+                    continue;
+                };
+                let Some(next_bytes) = estimated_bytes.checked_add(img_bytes) else {
+                    continue;
+                };
+                if next_bytes > MAX_PREDECODE_BYTES {
+                    continue;
+                }
+                let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
+                seen.insert(key);
+                total_pixels = total_pixels.saturating_add(pixels);
+                estimated_bytes = next_bytes;
+                jobs.push(PredecodeJob {
+                    cache_key: key.0,
+                    hint: key.1,
+                    reserved_bytes: img_bytes,
+                    img,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if jobs.len() < 2 || total_pixels < 131_072 {
+        return;
+    }
+
+    let decoded: Vec<_> = jobs
+        .into_par_iter()
+        .filter_map(|mut job| {
+            // Stay silent in the prepass; if decoding emits any warning (for example on a
+            // damaged main stream or mask), drop the predecoded entry so the draw path
+            // runs once with the caller's warning sink.
+            let warned = Arc::new(AtomicBool::new(false));
+            let warned_flag = warned.clone();
+            job.img.warning_sink = Arc::new(move |_| {
+                warned_flag.store(true, Ordering::Relaxed);
+            });
+            let mut dec = job.img.decoded_image(job.hint)?;
+            if warned.load(Ordering::Relaxed) {
+                return None;
+            }
+            let actual_bytes = match &dec.image {
+                crate::ImageData::Rgb(rgb) => rgb.data.len(),
+                crate::ImageData::Luma(luma) => luma.data.len(),
+            }
+            .saturating_add(dec.alpha.as_ref().map_or(0, |a| a.data.len()));
+            // Drop results whose codestream expanded beyond the reserved dictionary budget
+            // (e.g. JPEG 2000 or JBIG2 codestreams larger than their PDF dict dimensions).
+            if (actual_bytes as u64) > job.reserved_bytes {
+                return None;
+            }
+            match &mut dec.image {
+                crate::ImageData::Rgb(rgb) => rgb.data.shrink_to_fit(),
+                crate::ImageData::Luma(luma) => luma.data.shrink_to_fit(),
+            }
+            if let Some(alpha) = &mut dec.alpha {
+                alpha.data.shrink_to_fit();
+            }
+            Some(((job.cache_key, job.hint), dec))
+        })
+        .collect();
+
+    context.predecoded_images.extend(decoded);
 }
 
 fn interpret_annotation<'a>(
@@ -368,13 +646,9 @@ pub fn interpret<'a>(
             }
             TypedInstruction::FlatnessTolerance(_) => {}
             TypedInstruction::ColorSpaceStroke(c) => {
-                let cs = if let Some(named) = ColorSpace::new_from_name(c.0) {
-                    named
-                } else {
-                    context
-                        .get_color_space(resources, c.0)
-                        .unwrap_or(ColorSpace::device_gray())
-                };
+                let cs = ColorSpace::new_from_name(c.0)
+                    .or_else(|| context.get_color_space(resources, c.0))
+                    .unwrap_or(ColorSpace::device_gray());
 
                 if !cs.is_pattern() {
                     context.stroke_paint_mut().pattern = None;
@@ -383,13 +657,9 @@ pub fn interpret<'a>(
                 context.stroke_paint_mut().color_space = cs;
             }
             TypedInstruction::ColorSpaceNonStroke(c) => {
-                let cs = if let Some(named) = ColorSpace::new_from_name(c.0) {
-                    named
-                } else {
-                    context
-                        .get_color_space(resources, c.0)
-                        .unwrap_or(ColorSpace::device_gray())
-                };
+                let cs = ColorSpace::new_from_name(c.0)
+                    .or_else(|| context.get_color_space(resources, c.0))
+                    .unwrap_or(ColorSpace::device_gray());
 
                 if !cs.is_pattern() {
                     context.fill_paint_mut().pattern = None;
@@ -586,7 +856,7 @@ pub fn interpret<'a>(
                 if let Some(x_object) = resources.get_x_object(x.0).and_then(|s| {
                     XObject::new(
                         &s,
-                        |name| context.get_color_space(resources, name),
+                        |name| context.get_color_space_with_key(resources, name),
                         &warning_sink,
                         &cache,
                         transfer_function.clone(),
@@ -601,7 +871,7 @@ pub fn interpret<'a>(
                 let cache = context.interpreter_cache.object_cache.clone();
                 if let Some(x_object) = ImageXObject::new(
                     i.0,
-                    |name| context.get_color_space(resources, name),
+                    |name| context.get_color_space_with_key(resources, name),
                     &warning_sink,
                     &cache,
                     transfer_function,
@@ -670,5 +940,739 @@ pub fn interpret<'a>(
 
     while context.num_states() > num_states {
         context.restore_state(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::InterpreterCache;
+    use crate::font::GlyphRun;
+    use crate::x_object::soft_mask::SoftMask;
+    use crate::{BlendMode, ClipPath, DrawMode, DrawProps, Image, ImageDrawProps};
+    use hayro_syntax::Pdf;
+    use kurbo::BezPath;
+
+    fn build_pdf(objects: &[&[u8]]) -> Pdf {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        Pdf::new(Arc::new(out)).expect("valid synthetic pdf")
+    }
+
+    #[test]
+    fn broken_alpha_soft_mask_is_omitted() {
+        let content = b"/GS0 gs 0 0 10 10 re f";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let bad_form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /DCTDecode /Length 4 >>\nstream\n1234\nendstream";
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS0 << /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 5 0 R >> >> >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            bad_form,
+        ]);
+
+        struct CaptureMask(Vec<bool>);
+        impl<'a> Device<'a> for CaptureMask {
+            fn draw_path(&mut self, _: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+                self.0.push(props.soft_mask.is_some());
+            }
+            fn draw_rect(&mut self, _: &kurbo::Rect, props: DrawProps<'a>, _: &DrawMode) {
+                self.0.push(props.soft_mask.is_some());
+            }
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = CaptureMask(Vec::new());
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, vec![false], "broken /SMask /Alpha must be omitted");
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn reentrant_with_rgba_on_predecoded_image_does_not_panic() {
+        let img1 = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut img_obj = Vec::from(&img1[..]);
+        img_obj.resize(img_obj.len() + 131_072, 128);
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+            &img_obj,
+        ]);
+
+        struct ReentrantDevice(usize);
+        impl<'a> Device<'a> for ReentrantDevice {
+            fn predecode_images(&self) -> bool {
+                true
+            }
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    let td = Some((512, 256));
+                    r.with_rgba(
+                        |_, _| {
+                            self.0 += 1;
+                            r.with_rgba(
+                                |_, _| {
+                                    self.0 += 1;
+                                },
+                                td,
+                            );
+                        },
+                        td,
+                    );
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = ReentrantDevice(0);
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, 4);
+    }
+
+    #[test]
+    fn damaged_image_on_predecoded_page_reports_failure_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let header1 = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut good_img = Vec::from(&header1[..]);
+        good_img.resize(good_img.len() + 131_072, 128);
+        good_img.extend_from_slice(b"\nendstream");
+
+        let bad_jpeg = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length 16 >>\nstream\nnot a valid jpeg\nendstream";
+
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &good_img,
+            bad_jpeg,
+        ]);
+
+        struct DecodeAllImages;
+        impl<'a> Device<'a> for DecodeAllImages {
+            fn predecode_images(&self) -> bool {
+                true
+            }
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    r.with_rgba(|_, _| {}, Some((512, 256)));
+                }
+            }
+        }
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failures_cb = failures.clone();
+        let settings = InterpreterSettings {
+            warning_sink: Arc::new(move |w| {
+                if matches!(w, InterpreterWarning::ImageDecodeFailure) {
+                    failures_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            ..Default::default()
+        };
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            settings,
+        );
+        let mut dev = DecodeAllImages;
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+    }
+
+    fn build_flat_gray_baseline_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        // SOI
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        // DQT (id 0, 8-bit, all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1_u8; 64]);
+        // SOF0 (8-bit, 1 component, 1x1 sampling)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        // DHT DC table 0: single 1-bit code `0` -> symbol 0 (diff=0)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // DHT AC table 0: single 1-bit code `0` -> symbol 0 (EOB)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // SOS
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+        // Each 8x8 block is two `0` bits (DC=0, AC=EOB).
+        let blocks = (usize::from(width).div_ceil(8)) * (usize::from(height).div_ceil(8));
+        let bytes = (blocks * 2).div_ceil(8);
+        out.resize(out.len() + bytes, 0x00);
+        // EOI
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn invalid_matte_uses_same_mask_resolution_in_serial_and_parallel() {
+        let mask_jpeg = build_flat_gray_baseline_jpeg(1024, 1024);
+
+        let build_case = |matte_clause: &str| {
+            let mask_header = format!(
+                "<< /Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode {matte_clause}/Length {} >>\nstream\n",
+                mask_jpeg.len()
+            );
+            let mut mask_obj = mask_header.into_bytes();
+            mask_obj.extend_from_slice(&mask_jpeg);
+            mask_obj.extend_from_slice(b"\nendstream");
+
+            // 512x512 RGB main image (>= 131_072 px so parallel mask join is taken).
+            let main_len = 512 * 512 * 3;
+            let main_header = format!(
+                "<< /Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length {main_len} >>\nstream\n"
+            );
+            let mut main_obj = main_header.into_bytes();
+            main_obj.resize(main_obj.len() + main_len, 200);
+            main_obj.extend_from_slice(b"\nendstream");
+
+            let content = b"q 100 0 0 100 0 0 cm /Im1 Do Q";
+            let content_obj = format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                std::str::from_utf8(content).unwrap()
+            );
+            let pdf = build_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+                content_obj.as_bytes(),
+                &main_obj,
+                &mask_obj,
+            ]);
+
+            struct CaptureMaskDims(Option<(u32, u32)>);
+            impl<'a> Device<'a> for CaptureMaskDims {
+                fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+                fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+                fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
+                }
+                fn push_clip_path(&mut self, _: &ClipPath) {}
+                fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+                fn pop_clip(&mut self) {}
+                fn push_transparency_group(
+                    &mut self,
+                    _: f32,
+                    _: Option<SoftMask<'a>>,
+                    _: BlendMode,
+                    _: bool,
+                    _: bool,
+                ) {
+                }
+                fn pop_transparency_group(&mut self) {}
+                fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                    if let Image::Raster(r) = img {
+                        r.with_rgba(
+                            |_, alpha| {
+                                self.0 = alpha.map(|a| (a.width, a.height));
+                            },
+                            Some((100, 100)),
+                        );
+                    }
+                }
+            }
+
+            let page = &pdf.pages()[0];
+            let cache = InterpreterCache::new();
+            let mut ctx = Context::new(
+                Affine::IDENTITY,
+                kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+                &cache,
+                page.xref(),
+                InterpreterSettings::default(),
+            );
+            let mut dev = CaptureMaskDims(None);
+            interpret_page(page, &mut ctx, &mut dev);
+            dev.0
+        };
+
+        // Invalid `/Matte [0.5]` (1 component for RGB) still uses the shared full-res policy.
+        assert_eq!(build_case("/Matte [0.5] "), Some((1024, 1024)));
+        // Without `/Matte`, the 1024x1024 JPEG mask is decoded reduced (1/4 -> 256x256).
+        assert_eq!(build_case(""), Some((256, 256)));
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn predecode_budget_charges_smask_dimensions_and_rejects_unbounded() {
+        let mask_big = b"<< /Type /XObject /Subtype /Image /Width 10000 /Height 10000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
+        let img_with_big_mask = b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 5 0 R /Length 300 >>\nstream\n\nendstream";
+        let mask_no_dims = b"<< /Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
+        let img_with_unbounded_mask = b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 7 0 R /Length 300 >>\nstream\n\nendstream";
+
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Big 4 0 R /Unbounded 6 0 R >> >> >>",
+            img_with_big_mask,
+            mask_big,
+            img_with_unbounded_mask,
+            mask_no_dims,
+        ]);
+
+        let page = &pdf.pages()[0];
+        let cache = crate::cache::Cache::new();
+        let sink: WarningSinkFn = Arc::new(|_| {});
+
+        let big_stream = page
+            .resources()
+            .x_objects
+            .get::<Stream<'_>>(b"Big")
+            .unwrap();
+        let big_img = ImageXObject::new(&big_stream, |_| None, &sink, &cache, None).unwrap();
+        assert_eq!(
+            estimate_decoded_image_bytes(&big_img),
+            Some(10 * 10 * 3 + 10_000 * 10_000)
+        );
+
+        let unb_stream = page
+            .resources()
+            .x_objects
+            .get::<Stream<'_>>(b"Unbounded")
+            .unwrap();
+        let unb_img = ImageXObject::new(&unb_stream, |_| None, &sink, &cache, None).unwrap();
+        assert_eq!(estimate_decoded_image_bytes(&unb_img), None);
+    }
+
+    #[test]
+    fn repaired_pdf_without_trailer_respects_inactive_ocg() {
+        let content = b"/OC /L1 BDC 0 0 10 10 re f EMC";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        // Deliberately omit xref and trailer so Pdf::new repairs via XRefInput::RootRef.
+        let objects: [&[u8]; 5] = [
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Properties << /L1 5 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            b"<< /Type /OCG /Name (Hidden) >>",
+        ];
+        let mut out = Vec::from(&b"%PDF-1.4\n"[..]);
+        for (i, obj) in objects.iter().enumerate() {
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        out.extend_from_slice(b"%%EOF\n");
+        let pdf = Pdf::new(Arc::new(out)).expect("repaired pdf should load");
+        assert!(
+            pdf.xref().has_optional_content_groups(),
+            "repaired catalog with /OCProperties must set has_optional_content_groups"
+        );
+
+        struct CountDraws(usize);
+        impl<'a> Device<'a> for CountDraws {
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
+                self.0 += 1;
+            }
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {
+                self.0 += 1;
+            }
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = CountDraws(0);
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, 0, "inactive OCG layer must not be drawn");
+    }
+
+    #[test]
+    fn with_rgba_cropped_rejects_overflowing_crop_end() {
+        let header = b"<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 16 >>\nstream\n";
+        let mut img_obj = Vec::from(&header[..]);
+        img_obj.resize(img_obj.len() + 16, 200);
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 4 0 0 4 0 0 cm /Im1 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+        ]);
+
+        struct CropOverflowDevice(Vec<(u32, u32, Option<(u32, u32)>)>);
+        impl<'a> Device<'a> for CropOverflowDevice {
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    for crop in [
+                        (u32::MAX, 0, 1, 1),
+                        (0, u32::MAX, 1, 1),
+                        (u32::MAX, u32::MAX, 2, 2),
+                    ] {
+                        r.with_rgba_cropped(
+                            |data, _, origin| {
+                                self.0.push((data.width(), data.height(), origin));
+                            },
+                            Some((4, 4)),
+                            Some(crop),
+                        );
+                    }
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 10.0, 10.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = CropOverflowDevice(Vec::new());
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, vec![(4, 4, None), (4, 4, None), (4, 4, None)]);
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn text_only_device_skips_image_predecoding() {
+        let header = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut img_obj = Vec::from(&header[..]);
+        img_obj.resize(img_obj.len() + 131_072, 128);
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+            &img_obj,
+        ]);
+
+        struct InspectPredecode {
+            want_predecode: bool,
+            saw_predecoded: usize,
+        }
+        impl<'a> Device<'a> for InspectPredecode {
+            fn predecode_images(&self) -> bool {
+                self.want_predecode
+            }
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img
+                    && r.predecoded.lock().unwrap().is_some()
+                {
+                    self.saw_predecoded += 1;
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+
+        let mut text_dev = InspectPredecode {
+            want_predecode: false,
+            saw_predecoded: 0,
+        };
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        interpret_page(page, &mut ctx, &mut text_dev);
+        assert_eq!(
+            text_dev.saw_predecoded, 0,
+            "default device must not predecode images"
+        );
+
+        let mut raster_dev = InspectPredecode {
+            want_predecode: true,
+            saw_predecoded: 0,
+        };
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        interpret_page(page, &mut ctx, &mut raster_dev);
+        assert_eq!(
+            raster_dev.saw_predecoded, 2,
+            "opting-in device should receive predecoded images"
+        );
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn with_rgba_cropped_consumes_and_crops_predecoded_image() {
+        let header = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut img_obj = Vec::from(&header[..]);
+        for y in 0..256_u32 {
+            for x in 0..512_u32 {
+                img_obj.push(((x + y) & 0xFF) as u8);
+            }
+        }
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+            &img_obj,
+        ]);
+
+        struct CropPredecodedDevice {
+            consumed: usize,
+            checked_pixels: usize,
+        }
+        impl<'a> Device<'a> for CropPredecodedDevice {
+            fn predecode_images(&self) -> bool {
+                true
+            }
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    assert!(r.predecoded.lock().unwrap().is_some());
+                    r.with_rgba_cropped(
+                        |data, alpha, origin| {
+                            assert!(alpha.is_none());
+                            assert_eq!(origin, Some((10, 20)));
+                            assert_eq!((data.width(), data.height()), (32, 16));
+                            if let crate::ImageData::Luma(luma) = data {
+                                assert_eq!(luma.data[0], ((10 + 20) & 0xFF) as u8);
+                                assert_eq!(luma.data[32 + 1], ((11 + 21) & 0xFF) as u8);
+                                self.checked_pixels += 1;
+                            }
+                        },
+                        Some((512, 256)),
+                        Some((10, 20, 32, 16)),
+                    );
+                    if r.predecoded.lock().unwrap().is_none() {
+                        self.consumed += 1;
+                    }
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut dev = CropPredecodedDevice {
+            consumed: 0,
+            checked_pixels: 0,
+        };
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(
+            dev.consumed, 2,
+            "predecoded slot must be consumed on cropped draw"
+        );
+        assert_eq!(dev.checked_pixels, 2);
     }
 }

@@ -64,8 +64,20 @@ impl CacheKey for StencilImage<'_, '_> {
     }
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+type PredecodedSlot = Option<(Option<(u32, u32)>, crate::x_object::DecodedImage)>;
+
 /// A raster image.
-pub struct RasterImage<'a>(pub(crate) ImageXObject<'a>);
+pub struct RasterImage<'a> {
+    pub(crate) xobject: ImageXObject<'a>,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(crate) predecoded: std::sync::Mutex<PredecodedSlot>,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RasterImage<'_>>();
+};
 
 impl RasterImage<'_> {
     /// Run `func` with the decoded RGB and alpha data, optionally hinting at the desired resolution.
@@ -74,31 +86,85 @@ impl RasterImage<'_> {
         func: impl FnOnce(ImageData, Option<LumaData>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.0.decoded_image(target_dimension) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            let predecoded = self
+                .predecoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(dim, _)| *dim == target_dimension)
+                .map(|(_, d)| d);
+            if let Some(decoded) = predecoded {
+                func(decoded.image, decoded.alpha);
+                return;
+            }
+        }
+        if let Some(decoded) = self.xobject.decoded_image(target_dimension) {
             func(decoded.image, decoded.alpha);
         }
     }
 
+    #[doc(hidden)]
+    pub fn with_rgba_cropped(
+        &self,
+        func: impl FnOnce(ImageData, Option<LumaData>, Option<(u32, u32)>),
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            let predecoded = self
+                .predecoded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(|(dim, _)| *dim == target_dimension)
+                .map(|(_, d)| d);
+            if let Some(mut decoded) = predecoded {
+                let origin = source_crop.and_then(|crop| {
+                    crop_predecoded_image(
+                        &mut decoded,
+                        self.xobject.width(),
+                        self.xobject.height(),
+                        crop,
+                    )
+                });
+                func(decoded.image, decoded.alpha, origin);
+                return;
+            }
+        }
+        if let Some((decoded, origin)) = self
+            .xobject
+            .decoded_image_cropped(target_dimension, source_crop)
+        {
+            func(decoded.image, decoded.alpha, origin);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn has_mask(&self) -> bool {
+        self.xobject.has_mask()
+    }
+
     /// Return the underlying image stream.
     pub fn stream(&self) -> &Stream<'_> {
-        self.0.stream()
+        self.xobject.stream()
     }
 
     // Hidden: clients should use the dimensions of the decoded data.
     #[doc(hidden)]
     pub fn width(&self) -> u32 {
-        self.0.width()
+        self.xobject.width()
     }
 
     #[doc(hidden)]
     pub fn height(&self) -> u32 {
-        self.0.height()
+        self.xobject.height()
     }
 }
 
 impl CacheKey for RasterImage<'_> {
     fn cache_key(&self) -> u128 {
-        self.0.cache_key()
+        self.xobject.cache_key()
     }
 }
 
@@ -346,4 +412,57 @@ pub enum BlendMode {
     Color,
     /// Luminosity blend mode.
     Luminosity,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn crop_predecoded_image(
+    decoded: &mut crate::x_object::DecodedImage,
+    expected_w: u32,
+    expected_h: u32,
+    (x0, y0, cw, ch): (u32, u32, u32, u32),
+) -> Option<(u32, u32)> {
+    if decoded.alpha.is_some() || cw == 0 || ch == 0 {
+        return None;
+    }
+    let (scale_factors, width, height, channels, data) = match &mut decoded.image {
+        ImageData::Rgb(rgb) => (
+            rgb.scale_factors,
+            &mut rgb.width,
+            &mut rgb.height,
+            3_usize,
+            &mut rgb.data,
+        ),
+        ImageData::Luma(luma) => (
+            luma.scale_factors,
+            &mut luma.width,
+            &mut luma.height,
+            1_usize,
+            &mut luma.data,
+        ),
+    };
+    if scale_factors != (1.0, 1.0) || *width != expected_w || *height != expected_h {
+        return None;
+    }
+    let x1 = x0.checked_add(cw)?;
+    let y1 = y0.checked_add(ch)?;
+    if x1 > *width || y1 > *height {
+        return None;
+    }
+    let src_stride = (*width as usize).checked_mul(channels)?;
+    let dst_stride = (cw as usize).checked_mul(channels)?;
+    let x_off = (x0 as usize).checked_mul(channels)?;
+    let src_len = src_stride.checked_mul(*height as usize)?;
+    let dst_len = dst_stride.checked_mul(ch as usize)?;
+    if data.len() < src_len {
+        return None;
+    }
+    let mut cropped = Vec::with_capacity(dst_len);
+    for row in y0 as usize..y1 as usize {
+        let start = row * src_stride + x_off;
+        cropped.extend_from_slice(&data[start..start + dst_stride]);
+    }
+    *data = cropped;
+    *width = cw;
+    *height = ch;
+    Some((x0, y0))
 }

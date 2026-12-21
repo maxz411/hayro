@@ -12,7 +12,7 @@ use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Dict, Object};
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
-use kurbo::Affine;
+use kurbo::{Affine, Rect, Vec2};
 use smallvec::smallvec;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
@@ -32,10 +32,11 @@ struct Repr<'a> {
     dict_key: u128,
     parent_resources_key: Option<u128>,
     group: FormXObject<'a>,
+    group_bbox: Rect,
     mask_type: MaskType,
     parent_resources: Resources<'a>,
     root_transform: Affine,
-    bbox: kurbo::Rect,
+    bbox: Rect,
     interpreter_cache: InterpreterCache<'a>,
     transfer_function: Option<TransferFunction>,
     settings: InterpreterSettings,
@@ -114,13 +115,21 @@ impl<'a> SoftMask<'a> {
             .resources
             .is_none()
             .then(|| parent_resources.cache_key());
+        let root_transform = context.ctm();
+        let group_bbox = (root_transform * group.matrix).transform_rect_bbox(Rect::new(
+            group.bbox[0] as f64,
+            group.bbox[1] as f64,
+            group.bbox[2] as f64,
+            group.bbox[3] as f64,
+        ));
 
         Some(Self(Rc::new(Repr {
             dict_key: dict.cache_key(),
             parent_resources_key,
             group,
+            group_bbox,
             mask_type,
-            root_transform: context.ctm(),
+            root_transform,
             transfer_function,
             bbox: context.bbox(),
             interpreter_cache: context.interpreter_cache.clone(),
@@ -134,10 +143,25 @@ impl<'a> SoftMask<'a> {
 
     /// Interpret the contents of the mask into the given device.
     pub fn interpret(&self, device: &mut impl Device<'a>) {
-        let state = State::new(self.0.root_transform);
+        self.interpret_with_offset(device, Vec2::ZERO);
+    }
+
+    /// Interpret the contents of the mask into the given device, translated by `offset`.
+    pub fn interpret_with_offset(&self, device: &mut impl Device<'a>, offset: Vec2) {
+        let root_transform = if offset == Vec2::ZERO {
+            self.0.root_transform
+        } else {
+            Affine::translate(offset) * self.0.root_transform
+        };
+        let bbox = if offset == Vec2::ZERO {
+            self.0.bbox
+        } else {
+            self.0.bbox + offset
+        };
+        let state = State::new(root_transform);
         let mut ctx = Context::new_with(
-            self.0.root_transform,
-            self.0.bbox,
+            root_transform,
+            bbox,
             &self.0.interpreter_cache,
             self.0.xref,
             self.0.settings.clone(),
@@ -147,6 +171,11 @@ impl<'a> SoftMask<'a> {
         self.0
             .group
             .draw(&self.0.parent_resources, &mut ctx, device);
+    }
+
+    /// Return the transformed bounding box of the soft mask group.
+    pub fn group_bbox(&self) -> Rect {
+        self.0.group_bbox
     }
 
     /// Return the underlying mask type.

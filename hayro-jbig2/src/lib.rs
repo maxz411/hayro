@@ -69,7 +69,7 @@ pub use error::{
 
 use crate::file::parse_segments_sequential;
 use bitmap::Bitmap;
-use cancel::{Cancel, FILL_CHUNK, copy_work, row_mask};
+use cancel::{Cancel, copy_work, row_mask};
 pub use cancel::{CancelCheck, CancelHandle};
 use decode::CombinationOperator;
 use decode::generic;
@@ -382,15 +382,55 @@ impl PageBitmap {
     /// Return the pixels as 8-bit samples, with black as 0 and white as 255.
     pub fn data_u8(&self) -> core::result::Result<Vec<u8>, Cancelled> {
         let cancel = Cancel(self.cancel.as_ref());
-        let len = self.width() as usize * self.height() as usize;
-        let mut buf = Vec::with_capacity(len);
+        cancel.check()?;
+        let width = self.width() as usize;
+        let height = self.height() as usize;
+        let len = width * height;
 
-        while buf.len() < len {
-            cancel.check()?;
-            buf.resize(len.min(buf.len() + FILL_CHUNK), 0xFF);
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if len >= 262_144 && height >= 64 {
+            let mut buf = vec![0xFF_u8; len];
+            self.store_black_u8(&mut buf, cancel)?;
+            return Ok(buf);
         }
 
-        self.store_black_u8(&mut buf, cancel)?;
+        let mut buf = Vec::with_capacity(len);
+        let mask = row_mask(copy_work(self.width())) as usize;
+        let full_words = width / 32;
+        let rem_pixels = width % 32;
+
+        for (y, row) in self.rows().enumerate() {
+            if y & mask == mask {
+                cancel.check()?;
+            }
+
+            for &word in &row[..full_words] {
+                if word == 0 {
+                    buf.extend_from_slice(&[0xFF; 32]);
+                } else {
+                    for byte in word.to_be_bytes() {
+                        buf.extend_from_slice(&U8_PIXELS[byte as usize]);
+                    }
+                }
+            }
+
+            if rem_pixels > 0 {
+                let word = row[full_words];
+                if word == 0 {
+                    buf.extend_from_slice(&[0xFF; 32][..rem_pixels]);
+                } else {
+                    let mut left = rem_pixels;
+                    for byte in word.to_be_bytes() {
+                        let take = left.min(8);
+                        buf.extend_from_slice(&U8_PIXELS[byte as usize][..take]);
+                        left -= take;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(buf)
     }
@@ -404,12 +444,7 @@ impl PageBitmap {
         );
 
         let cancel = Cancel(self.cancel.as_ref());
-
-        for chunk in buf.chunks_mut(FILL_CHUNK) {
-            cancel.check()?;
-            chunk.fill(0xFF);
-        }
-
+        cancel.check()?;
         self.store_black_u8(buf, cancel)
     }
 
@@ -418,26 +453,50 @@ impl PageBitmap {
         buf: &mut [u8],
         cancel: Cancel<'_>,
     ) -> core::result::Result<(), Cancelled> {
+        let width = self.width() as usize;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if buf.len() >= 262_144 && self.height() >= 64 {
+            use rayon::prelude::*;
+            let stride = self.bitmap.stride as usize;
+            const ROWS_PER_CHUNK: usize = 64;
+            return buf
+                .par_chunks_mut(width * ROWS_PER_CHUNK)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out_chunk)| {
+                    cancel.check()?;
+                    let y0 = chunk_idx * ROWS_PER_CHUNK;
+                    for (dy, out) in out_chunk.chunks_exact_mut(width).enumerate() {
+                        let row = &self.bitmap.data[(y0 + dy) * stride..(y0 + dy + 1) * stride];
+                        for (&word, out) in row.iter().zip(out.chunks_mut(32)) {
+                            if word == 0 {
+                                out.fill(0xFF);
+                                continue;
+                            }
+                            for (byte, out) in word.to_be_bytes().into_iter().zip(out.chunks_mut(8))
+                            {
+                                out.copy_from_slice(&U8_PIXELS[byte as usize][..out.len()]);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+        }
+
         let mask = row_mask(copy_work(self.width())) as usize;
 
-        for (y, (row, out)) in self
-            .rows()
-            .zip(buf.chunks_exact_mut(self.width() as usize))
-            .enumerate()
-        {
+        for (y, (row, out)) in self.rows().zip(buf.chunks_exact_mut(width)).enumerate() {
             if y & mask == mask {
                 cancel.check()?;
             }
 
-            for (word, out) in row.iter().zip(out.chunks_mut(32)) {
-                if *word == 0 {
+            for (&word, out) in row.iter().zip(out.chunks_mut(32)) {
+                if word == 0 {
+                    out.fill(0xFF);
                     continue;
                 }
 
                 for (byte, out) in word.to_be_bytes().into_iter().zip(out.chunks_mut(8)) {
-                    if byte != 0 {
-                        out.copy_from_slice(&U8_PIXELS[byte as usize][..out.len()]);
-                    }
+                    out.copy_from_slice(&U8_PIXELS[byte as usize][..out.len()]);
                 }
             }
         }

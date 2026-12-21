@@ -3,6 +3,8 @@ mod form;
 mod image;
 pub(crate) mod soft_mask;
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub(crate) use decode::DecodedImage;
 pub(crate) use form::FormXObject;
 pub(crate) use image::ImageXObject;
 
@@ -27,7 +29,7 @@ pub(crate) enum XObject<'a> {
 impl<'a> XObject<'a> {
     pub(crate) fn new(
         stream: &Stream<'a>,
-        resolve_cs: impl FnOnce(&Name<'_>) -> Option<ColorSpace>,
+        resolve_cs: impl FnOnce(&Name<'_>) -> Option<(ColorSpace, u128)>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,

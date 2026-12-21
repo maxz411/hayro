@@ -12,6 +12,7 @@ use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
 use hayro_syntax::object::dict::keys::{BASE_FONT, FONT_DESC, FONT_WEIGHT, ITALIC_ANGLE};
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 
 /// The 14 standard fonts of PDF.
 #[derive(Copy, Clone, Debug, Hash)]
@@ -175,7 +176,7 @@ pub(crate) struct StandardKind {
     widths: Vec<Width>,
     missing_width: f32,
     fallback: bool,
-    code_to_glyph: Box<[GlyphId; 256]>,
+    code_to_glyph: Box<[Cell<u32>; 256]>,
     encodings: FxHashMap<u8, String>,
 }
 
@@ -204,19 +205,16 @@ impl StandardKind {
 
         let program = loader.resolve(&FontQuery::Standard(base_font))?;
 
-        let mut kind = Self {
+        Some(Self {
             base_font,
             program,
             widths,
             missing_width,
             encodings: encoding_map,
-            code_to_glyph: Box::new([GlyphId::NOTDEF; 256]),
+            code_to_glyph: Box::new([const { Cell::new(u32::MAX) }; 256]),
             fallback,
             encoding,
-        };
-        kind.code_to_glyph = Box::new(std::array::from_fn(|code| kind.lookup_glyph(code as u8)));
-
-        Some(kind)
+        })
     }
 
     fn code_to_ps_name(&self, code: u8) -> Option<&str> {
@@ -232,7 +230,14 @@ impl StandardKind {
     }
 
     pub(crate) fn map_code(&self, code: u8) -> GlyphId {
-        self.code_to_glyph[code as usize]
+        let cell = &self.code_to_glyph[code as usize];
+        let cached = cell.get();
+        if cached != u32::MAX {
+            return GlyphId::new(cached);
+        }
+        let gid = self.lookup_glyph(code);
+        cell.set(gid.to_u32());
+        gid
     }
 
     fn lookup_glyph(&self, code: u8) -> GlyphId {

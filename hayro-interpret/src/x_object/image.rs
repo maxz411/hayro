@@ -1,4 +1,4 @@
-use super::decode::{DecodedImage, DecodedMask, decode_image, decode_mask};
+use super::decode::{DecodedImage, DecodedMask, decode_image, decode_image_cropped, decode_mask};
 use super::xobject_oc;
 use crate::WarningSinkFn;
 use crate::cache::Cache;
@@ -9,13 +9,14 @@ use crate::interpret::state::ActiveTransferFunction;
 use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
-use kurbo::Affine;
+use kurbo::{Affine, Rect};
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
     width: u32,
     height: u32,
     pub(crate) color_space: Option<ColorSpace>,
+    resolved_cs_key: Option<u128>,
     pub(crate) cache: Cache,
     pub(crate) interpolate: bool,
     pub(crate) kind: ImageKind,
@@ -40,7 +41,7 @@ impl ImageKind {
 impl<'a> ImageXObject<'a> {
     pub(crate) fn new(
         stream: &Stream<'a>,
-        resolve_cs: impl FnOnce(&Name<'_>) -> Option<ColorSpace>,
+        resolve_cs: impl FnOnce(&Name<'_>) -> Option<(ColorSpace, u128)>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,
@@ -65,7 +66,7 @@ impl<'a> ImageXObject<'a> {
 
     fn new_inner(
         stream: &Stream<'a>,
-        resolve_cs: impl FnOnce(&Name<'_>) -> Option<ColorSpace>,
+        resolve_cs: impl FnOnce(&Name<'_>) -> Option<(ColorSpace, u128)>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         mut kind: ImageKind,
@@ -82,22 +83,24 @@ impl<'a> ImageXObject<'a> {
             kind = ImageKind::StencilMask;
         }
 
-        let image_cs = if kind.is_mask() {
-            Some(ColorSpace::device_gray())
+        let (image_cs, resolved_cs_key) = if kind.is_mask() {
+            (Some(ColorSpace::device_gray()), None)
         } else {
             let cs_obj = dict
                 .get::<Object<'_>>(CS)
                 .or_else(|| dict.get::<Object<'_>>(COLORSPACE));
 
-            cs_obj
-                .clone()
-                .and_then(|c| ColorSpace::new(c, cache))
-                // Against the spec, some producers name color spaces in image XObjects (#1311).
-                .or_else(|| {
-                    cs_obj
-                        .and_then(|c| c.into_name())
-                        .and_then(|n| resolve_cs(&n))
-                })
+            match cs_obj.clone().and_then(|c| ColorSpace::new(c, cache)) {
+                Some(cs) => (Some(cs), None),
+                None => match cs_obj
+                    .and_then(|c| c.into_name())
+                    .and_then(|n| resolve_cs(&n))
+                {
+                    // Against the spec, some producers name color spaces in image XObjects (#1311).
+                    Some((cs, key)) => (Some(cs), Some(key)),
+                    None => (None, None),
+                },
+            }
         };
 
         let interpolate = dict
@@ -117,6 +120,7 @@ impl<'a> ImageXObject<'a> {
             cache: cache.clone(),
             height,
             color_space: image_cs,
+            resolved_cs_key,
             warning_sink: warning_sink.clone(),
             transfer_function,
             interpolate,
@@ -161,12 +165,12 @@ impl<'a> ImageXObject<'a> {
             soft_mask = None;
         }
 
-        device.push_transparency_group(
+        let image_bbox = transform.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
+        device.push_image_transparency_group(
             context.fill_paint().alpha,
             std::mem::take(&mut soft_mask),
             blend_mode,
-            false,
-            false,
+            image_bbox,
         );
 
         // The transparency group already applies the fill alpha.
@@ -178,7 +182,22 @@ impl<'a> ImageXObject<'a> {
                 image_xobject: self.clone(),
             })
         } else {
-            Image::Raster(RasterImage(self.clone()))
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            let predecoded =
+                if !context.predecoded_images.is_empty() && self.transfer_function.is_none() {
+                    let hint = crate::util::image_decode_hint(&transform, self.width, self.height);
+                    context
+                        .predecoded_images
+                        .remove(&(self.cache_key(), hint))
+                        .map(|d| (hint, d))
+                } else {
+                    None
+                };
+            Image::Raster(RasterImage {
+                xobject: self.clone(),
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                predecoded: std::sync::Mutex::new(predecoded),
+            })
         };
 
         device.draw_image(
@@ -217,6 +236,18 @@ impl<'a> ImageXObject<'a> {
         decode_image(self, target_dimension)
     }
 
+    pub(crate) fn decoded_image_cropped(
+        &self,
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(DecodedImage, Option<(u32, u32)>)> {
+        if self.kind.is_mask() {
+            return None;
+        }
+
+        decode_image_cropped(self, target_dimension, source_crop)
+    }
+
     pub(crate) fn width(&self) -> u32 {
         self.width
     }
@@ -229,7 +260,7 @@ impl<'a> ImageXObject<'a> {
         &self.stream
     }
 
-    fn has_mask(&self) -> bool {
+    pub(crate) fn has_mask(&self) -> bool {
         let dict = self.stream.dict();
 
         dict.contains_key(SMASK_IN_DATA) || dict.contains_key(SMASK) || dict.contains_key(MASK)
@@ -238,6 +269,9 @@ impl<'a> ImageXObject<'a> {
 
 impl CacheKey for ImageXObject<'_> {
     fn cache_key(&self) -> u128 {
-        self.stream.cache_key()
+        match self.resolved_cs_key {
+            Some(cs_key) => crate::util::hash128(&(self.stream.cache_key(), cs_key)),
+            None => self.stream.cache_key(),
+        }
     }
 }
