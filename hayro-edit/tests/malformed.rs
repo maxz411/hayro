@@ -610,3 +610,44 @@ fn an_appearance_the_renderer_collapses_is_refused() {
         Err(Error::Damaged)
     );
 }
+
+#[test]
+fn a_reference_to_an_entry_that_leads_nowhere_is_refused() {
+    // The table lists objects 1–10, but note 5's entry misses it, and its
+    // appearance is object 11, which only the body has. Reading the note
+    // has hayro rebuild the table and find both, so a new object 11 would
+    // become its appearance.
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>".into(),
+        "<< >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /AP << /N 11 0 R >> >>".into(),
+    ];
+    objects.extend((6..=10).map(|_| "<< >>".to_string()));
+    objects.push(format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{CONTENT}\nendstream",
+        CONTENT.len()
+    ));
+    let mut bytes = build(&objects, Some(11));
+    // List only 1–10, with 5 at an offset that misses it.
+    let table = bytes.windows(6).position(|w| w == b"\nxref\n").unwrap() + 1;
+    let mut lines: Vec<String> = String::from_utf8_lossy(&bytes[table..])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines[1] = "0 11".into();
+    lines[2 + 5] = "0000000003 00000 n".into();
+    lines.remove(2 + 11);
+    bytes.truncate(table);
+    bytes.extend_from_slice(lines.join("\r\n").as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    let pdf = Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.xref().locations().len(), 10);
+    assert!(!pdf.xref().is_repaired());
+    assert_eq!(hayro_edit::check(&pdf).err(), Some(Error::Damaged));
+    assert_eq!(
+        layer(vec![add(0, note("x"))]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
+}
