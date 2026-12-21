@@ -690,7 +690,7 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.jump(pos);
     finder.forward_tag(needle)?;
     finder.skip_white_spaces_and_comments();
-    finder.read_without_context::<i32>()?.try_into().ok()
+    finder.read_without_context::<usize>()
 }
 
 /// Where an object is stored, by the cross-reference data.
@@ -867,13 +867,13 @@ fn populate_from_xref_table<'a>(
 
     let mut max_obj = 0;
 
-    if let Some(prev) = trailer.get::<i32>(PREV) {
-        populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = trailer.get::<usize>(PREV) {
+        populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     // In hybrid files, `XRefStm` entries override `Prev` ones.
-    if let Some(xref_stm) = trailer.get::<i32>(XREF_STM) {
-        populate_xref_impl_inner(data, xref_stm as usize, insert_map, visited)?;
+    if let Some(xref_stm) = trailer.get::<usize>(XREF_STM) {
+        populate_xref_impl_inner(data, xref_stm, insert_map, visited)?;
     }
 
     while let Some(header) = reader.read_without_context::<SubsectionHeader>() {
@@ -916,8 +916,8 @@ fn populate_from_xref_stream<'a>(
         .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
         .get();
 
-    if let Some(prev) = stream.dict().get::<i32>(PREV) {
-        let _ = populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = stream.dict().get::<usize>(PREV) {
+        let _ = populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     let size = stream.dict().get::<u32>(SIZE)?;
