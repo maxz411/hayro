@@ -893,6 +893,12 @@ fn populate_from_xref_table<'a>(
                     ObjectIdentifier::new(obj_number, entry.gen_number),
                     EntryType::Normal(entry.offset),
                 );
+            } else if entry.gen_number > 0 {
+                let id = ObjectIdentifier::new(obj_number, entry.gen_number - 1);
+                // Hybrid files list objects of the `XRefStm` as free here.
+                if matches!(insert_map.get(&id), Some(EntryType::Normal(_))) {
+                    insert_map.remove(&id);
+                }
             }
         }
     }
@@ -995,7 +1001,16 @@ fn xref_stream_subsection<'a>(
 
         match f_type {
             0 => {
-                xref_reader.skip_bytes(f2_len as usize + f3_len as usize)?;
+                xref_reader.skip_bytes(f2_len as usize)?;
+                let next_gen = if f3_len > 0 {
+                    xref_stream_num(xref_reader.read_bytes(f3_len as usize)?)?
+                } else {
+                    0
+                };
+
+                if let Some(gen_number) = next_gen.checked_sub(1) {
+                    insert_map.remove(&ObjectIdentifier::new(obj_number, gen_number as i32));
+                }
             }
             1 => {
                 let offset = if f2_len > 0 {
