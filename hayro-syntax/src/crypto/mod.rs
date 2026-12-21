@@ -331,7 +331,8 @@ impl CryptFilters {
             Some(name) => match named.get(name.deref()) {
                 Some(Some(cipher)) => Ok(*cipher),
                 Some(None) => Err(UnsupportedAlgorithm),
-                None => Ok(Cipher::Identity),
+                None if name.as_ref() == IDENTITY => Ok(Cipher::Identity),
+                None => Err(UnsupportedAlgorithm),
             },
             None => Ok(Cipher::Identity),
         };
