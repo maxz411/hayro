@@ -993,8 +993,7 @@ fn xref_stream_subsection<'a>(
         let f_type = if f1_len == 0 {
             1
         } else {
-            // TODO: Support a first-field width other than 1.
-            xref_reader.read_bytes(1)?[0]
+            xref_stream_num(xref_reader.read_bytes(f1_len as usize)?)?
         };
 
         let obj_number = start.checked_add(i)?;
