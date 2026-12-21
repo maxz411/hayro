@@ -94,7 +94,7 @@ impl OcgState {
 
         let ve = ocmd
             .get::<Array<'_>>(VE)
-            .and_then(|ve| self.evaluate_visibility_expression(&ve, 0));
+            .and_then(|ve| self.evaluate_visibility_expression(&ve, &mut 64));
 
         let is_active = if let Some(ve) = ve {
             ve
@@ -133,21 +133,26 @@ impl OcgState {
         self.visibility_stack.last().copied().unwrap_or(true)
     }
 
-    fn evaluate_visibility_expression(&self, expression: &Array<'_>, depth: u8) -> Option<bool> {
-        if depth > 32 {
-            return None;
-        }
+    fn evaluate_visibility_expression(
+        &self,
+        expression: &Array<'_>,
+        budget: &mut u8,
+    ) -> Option<bool> {
+        // Shared subexpressions could otherwise take exponential time.
+        *budget = budget.checked_sub(1)?;
 
         let mut items = expression.raw_iter();
+        let mut resolved = expression.iter::<Object<'_>>();
         let MaybeRef::NotRef(Object::Name(operator)) = items.next()? else {
             return None;
         };
-        let mut operands = items.map(|item| match item {
-            MaybeRef::Ref(ref_) => Some(!self.inactive_ocgs.contains(&ref_.into())),
-            MaybeRef::NotRef(Object::Array(nested)) => {
-                self.evaluate_visibility_expression(&nested, depth + 1)
+        resolved.next();
+        let mut operands = items.map(|item| match (item, resolved.next()) {
+            (_, Some(Object::Array(nested))) => {
+                self.evaluate_visibility_expression(&nested, budget)
             }
-            MaybeRef::NotRef(_) => None,
+            (MaybeRef::Ref(ref_), _) => Some(!self.inactive_ocgs.contains(&ref_.into())),
+            _ => None,
         });
 
         match operator.as_ref() {
