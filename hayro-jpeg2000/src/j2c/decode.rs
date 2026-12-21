@@ -35,39 +35,73 @@ pub(crate) fn decode<'a>(
     let mut sign_shift_applied = alloc::vec![false; header.component_infos.len()];
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if tiles.len() >= 2
-        && (header.size_data.image_width() as usize * header.size_data.image_height() as usize)
-            >= 131_072
-    {
-        use rayon::prelude::*;
+    let parallel_tile_batch_size = {
+        // Bound reconstructed tile planes held in flight to at most 32 MiB and at
+        // most the rayon thread count so multi-tile parallel decode does not hold
+        // every tile's output alongside `ctx.channel_data`.
+        const MAX_TILE_BATCH_BYTES: usize = 32 * 1024 * 1024;
+        let image_samples = header
+            .size_data
+            .image_width()
+            .saturating_mul(header.size_data.image_height()) as usize;
+        if tiles.len() >= 2 && image_samples >= 131_072 {
+            let max_tile_samples = tiles
+                .iter()
+                .map(|t| {
+                    (t.rect.x1.saturating_sub(t.rect.x0) as usize)
+                        .saturating_mul(t.rect.y1.saturating_sub(t.rect.y0) as usize)
+                })
+                .max()
+                .unwrap_or(0);
+            let tile_plane_bytes = max_tile_samples
+                .saturating_mul(header.component_infos.len())
+                .saturating_mul(size_of::<f32>());
+            (MAX_TILE_BATCH_BYTES / tile_plane_bytes.max(1)).min(rayon::current_num_threads().max(1))
+        } else {
+            0
+        }
+    };
 
-        let decoded_tiles = tiles
-            .par_iter()
-            .map_init(
-                || (DecompositionStorage::default(), TileDecodeContext::default()),
-                |(storage, tile_ctx), tile| {
-                    cancel.check()?;
-                    let progression_iterator = progression_iterator(tile, header)?;
-                    decode_tile_detached(tile, header, progression_iterator, tile_ctx, storage, cancel)
-                },
-            )
-            .collect::<Result<Vec<_>>>()?;
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if parallel_tile_batch_size >= 2 {
+        use rayon::prelude::*;
 
         let sample_count =
             header.size_data.image_width() as usize * header.size_data.image_height() as usize;
 
-        for (tile, mut tile_outputs) in tiles.iter().zip(decoded_tiles) {
-            for (idx, component_info) in header.component_infos.iter().enumerate() {
-                store_output(
-                    tile,
-                    header,
-                    &mut tile_outputs[idx],
-                    &mut ctx.channel_data[idx],
-                    component_info,
-                    false,
-                    sample_count,
-                    cancel,
-                )?;
+        for tile_batch in tiles.chunks(parallel_tile_batch_size) {
+            let decoded_tiles = tile_batch
+                .par_iter()
+                .map_init(
+                    || (DecompositionStorage::default(), TileDecodeContext::default()),
+                    |(storage, tile_ctx), tile| {
+                        cancel.check()?;
+                        let progression_iterator = progression_iterator(tile, header)?;
+                        decode_tile_detached(
+                            tile,
+                            header,
+                            progression_iterator,
+                            tile_ctx,
+                            storage,
+                            cancel,
+                        )
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+
+            for (tile, mut tile_outputs) in tile_batch.iter().zip(decoded_tiles) {
+                for (idx, component_info) in header.component_infos.iter().enumerate() {
+                    store_output(
+                        tile,
+                        header,
+                        &mut tile_outputs[idx],
+                        &mut ctx.channel_data[idx],
+                        component_info,
+                        false,
+                        sample_count,
+                        cancel,
+                    )?;
+                }
             }
         }
     } else {

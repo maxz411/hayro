@@ -1,5 +1,8 @@
 use super::mask::decode_mask;
-use super::{DecodeContext, decode_context, decode_u8_samples, fix_image_length, unpack_samples};
+use super::{
+    DecodeContext, decode_context, decode_u8_samples, fix_image_length, mask_target_dimension,
+    unpack_samples,
+};
 use crate::color::{ColorComponents, ToLuma, ToRgb};
 use crate::interpret::state::ActiveTransferFunction;
 use crate::x_object::image::ImageXObject;
@@ -35,11 +38,7 @@ pub(crate) fn decode_image_cropped(
                 .or_else(|| dict.get::<Stream<'_>>(MASK))
             && let Some(mask_obj) = ImageXObject::new_mask(&s_mask, &obj.warning_sink, &obj.cache)
         {
-            let has_matte = dict
-                .get::<Stream<'_>>(SMASK)
-                .and_then(|s| s.dict().get::<hayro_syntax::object::Array<'_>>(MATTE))
-                .is_some();
-            let mask_target = if has_matte { None } else { target_dimension };
+            let mask_target = mask_target_dimension(dict, target_dimension);
             type MainDecodeResult<'b> = (ImageData, DecodeContext<'b>, Option<(u32, u32)>);
             let (main_res, mask_res) = rayon::join(
                 || -> Option<MainDecodeResult<'_>> {
@@ -310,7 +309,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         {
             let obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
 
-            decode_mask(&obj, self.target_dimension).map(|decoded| decoded.luma)
+            decode_mask(&obj, mask_target_dimension(dict, self.target_dimension))
+                .map(|decoded| decoded.luma)
         } else if self.color_key_mask.is_some() {
             self.decoded_color_key_mask
                 .take()

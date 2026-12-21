@@ -270,6 +270,11 @@ fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+#[inline(always)]
+fn clamp_u8_i64(v: i64) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
 // Decode one 8x8 block keeping only the top-left 4x4 coefficients, then run exact
 // 2-pixel box-averaged 4x4 IDCT into `out[16]`.
 #[inline(always)]
@@ -282,14 +287,19 @@ fn decode_block_4x4(
     out: &mut [u8; 16],
 ) -> Option<()> {
     let s = u32::from(br.decode_huff(dc_table)?);
-    if s > 15 {
+    // 8-bit baseline JPEG (ITU-T T.81 Table F.1) permits DC categories 0..=11.
+    if s > 11 {
         return None;
     }
     let diff = if s == 0 { 0 } else { br.receive_extend(s) };
-    *dc_pred = dc_pred.wrapping_add(diff);
+    let next_dc = dc_pred.checked_add(diff)?;
+    if !(-32_768..=32_767).contains(&next_dc) {
+        return None;
+    }
+    *dc_pred = next_dc;
 
-    let mut c = [0_i32; 16];
-    c[0] = *dc_pred * qt_4x4[0];
+    let mut c = [0_i64; 16];
+    c[0] = i64::from(*dc_pred) * i64::from(qt_4x4[0]);
     let mut has_ac = false;
 
     let mut k = 1_usize;
@@ -304,6 +314,10 @@ fn decode_block_4x4(
             }
             break;
         }
+        // 8-bit baseline JPEG (ITU-T T.81 Table F.2) permits AC categories 1..=10.
+        if s > 10 {
+            return None;
+        }
         k += r;
         if k >= 64 {
             return None;
@@ -311,7 +325,7 @@ fn decode_block_4x4(
         let dst = ZIGZAG_4X4[k];
         if dst != 255 {
             let val = br.receive_extend(s);
-            c[dst as usize] = val * qt_4x4[dst as usize];
+            c[dst as usize] = i64::from(val) * i64::from(qt_4x4[dst as usize]);
             has_ac = true;
         } else {
             br.skip_bits(s);
@@ -320,13 +334,13 @@ fn decode_block_4x4(
     }
 
     if !has_ac {
-        let px = clamp_u8(((c[0] + 4) >> 3) + 128);
+        let px = clamp_u8_i64(((c[0] + 4) >> 3) + 128);
         out.fill(px);
         return Some(());
     }
 
-    // 1D 4-point box-averaged IDCT along rows (Q12).
-    let mut tmp = [0_i32; 16];
+    // 1D 4-point box-averaged IDCT along rows (Q12, i64 intermediates cannot overflow).
+    let mut tmp = [0_i64; 16];
     for r in 0..4 {
         let base = r * 4;
         let c0 = c[base];
@@ -357,10 +371,10 @@ fn decode_block_4x4(
         let a1 = t0 - t2;
         let b0 = c1 * 5249 + c3 * 1843;
         let b1 = c1 * 2174 - c3 * 4450;
-        out[col] = clamp_u8(((a0 + b0 + 16384) >> 15) + 128);
-        out[4 + col] = clamp_u8(((a1 + b1 + 16384) >> 15) + 128);
-        out[8 + col] = clamp_u8(((a1 - b1 + 16384) >> 15) + 128);
-        out[12 + col] = clamp_u8(((a0 - b0 + 16384) >> 15) + 128);
+        out[col] = clamp_u8_i64(((a0 + b0 + 16384) >> 15) + 128);
+        out[4 + col] = clamp_u8_i64(((a1 + b1 + 16384) >> 15) + 128);
+        out[8 + col] = clamp_u8_i64(((a1 - b1 + 16384) >> 15) + 128);
+        out[12 + col] = clamp_u8_i64(((a0 - b0 + 16384) >> 15) + 128);
     }
 
     Some(())
@@ -378,14 +392,19 @@ fn decode_block_2x2(
     out: &mut [u8; 4],
 ) -> Option<()> {
     let s = u32::from(br.decode_huff(dc_table)?);
-    if s > 15 {
+    // 8-bit baseline JPEG (ITU-T T.81 Table F.1) permits DC categories 0..=11.
+    if s > 11 {
         return None;
     }
     let diff = if s == 0 { 0 } else { br.receive_extend(s) };
-    *dc_pred = dc_pred.wrapping_add(diff);
+    let next_dc = dc_pred.checked_add(diff)?;
+    if !(-32_768..=32_767).contains(&next_dc) {
+        return None;
+    }
+    *dc_pred = next_dc;
 
-    let mut c = [0_i32; 16];
-    c[0] = *dc_pred * qt_4x4[0];
+    let mut c = [0_i64; 16];
+    c[0] = i64::from(*dc_pred) * i64::from(qt_4x4[0]);
     let mut has_ac = false;
 
     let mut k = 1_usize;
@@ -400,6 +419,10 @@ fn decode_block_2x2(
             }
             break;
         }
+        // 8-bit baseline JPEG (ITU-T T.81 Table F.2) permits AC categories 1..=10.
+        if s > 10 {
+            return None;
+        }
         k += r;
         if k >= 64 {
             return None;
@@ -407,7 +430,7 @@ fn decode_block_2x2(
         let dst = ZIGZAG_4X4[k];
         if dst != 255 {
             let val = br.receive_extend(s);
-            c[dst as usize] = val * qt_4x4[dst as usize];
+            c[dst as usize] = i64::from(val) * i64::from(qt_4x4[dst as usize]);
             has_ac = true;
         } else {
             br.skip_bits(s);
@@ -416,13 +439,13 @@ fn decode_block_2x2(
     }
 
     if !has_ac {
-        let px = clamp_u8(((c[0] + 4) >> 3) + 128);
+        let px = clamp_u8_i64(((c[0] + 4) >> 3) + 128);
         out.fill(px);
         return Some(());
     }
 
     // Row 0, 1, 3 only (row 2 has weight 0 in 4-pixel average).
-    let row_2pt = |base: usize| -> (i32, i32) {
+    let row_2pt = |base: usize| -> (i64, i64) {
         let t0 = c[base] * 4096;
         let b = c[base + 1] * 3711 - c[base + 3] * 1303;
         ((t0 + b + 2048) >> 12, (t0 - b + 2048) >> 12)
@@ -433,13 +456,13 @@ fn decode_block_2x2(
 
     let t0l = r0l * 4096;
     let bl = r1l * 3711 - r3l * 1303;
-    out[0] = clamp_u8(((t0l + bl + 16384) >> 15) + 128);
-    out[2] = clamp_u8(((t0l - bl + 16384) >> 15) + 128);
+    out[0] = clamp_u8_i64(((t0l + bl + 16384) >> 15) + 128);
+    out[2] = clamp_u8_i64(((t0l - bl + 16384) >> 15) + 128);
 
     let t0r = r0r * 4096;
     let br_v = r1r * 3711 - r3r * 1303;
-    out[1] = clamp_u8(((t0r + br_v + 16384) >> 15) + 128);
-    out[3] = clamp_u8(((t0r - br_v + 16384) >> 15) + 128);
+    out[1] = clamp_u8_i64(((t0r + br_v + 16384) >> 15) + 128);
+    out[3] = clamp_u8_i64(((t0r - br_v + 16384) >> 15) + 128);
 
     Some(())
 }
@@ -1161,7 +1184,7 @@ fn write_mcu_pixels(
 
 #[cfg(test)]
 mod tests {
-    use super::HuffTable;
+    use super::{BitReader, HuffTable, decode_block_2x2, decode_block_4x4};
 
     #[test]
     fn oversubscribed_huffman_table_rejected() {
@@ -1182,5 +1205,92 @@ mod tests {
         bits10[0] = 2;
         bits10[9] = 1;
         assert!(table.build(&bits10, &[0, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn reduced_idct_handles_large_coefficients_and_rejects_out_of_range() {
+        // DC table: 0 -> s=0 (1 bit), 10 -> s=1 (2 bits), 110 -> s=12 (3 bits, invalid for 8-bit).
+        let mut dc_table = HuffTable::default();
+        let mut dc_bits = [0_u8; 16];
+        dc_bits[0] = 1;
+        dc_bits[1] = 1;
+        dc_bits[2] = 1;
+        assert!(dc_table.build(&dc_bits, &[0, 1, 12]).is_some());
+
+        // AC table: 0 -> 0x00 EOB (1 bit), 10 -> 0x0A (2 bits), 110 -> 0x0B (3 bits, invalid).
+        let mut ac_table = HuffTable::default();
+        let mut ac_bits = [0_u8; 16];
+        ac_bits[0] = 1;
+        ac_bits[1] = 1;
+        ac_bits[2] = 1;
+        assert!(ac_table.build(&ac_bits, &[0x00, 0x0A, 0x0B]).is_some());
+
+        let qt_max = [255_i32; 16];
+
+        // 1) Extreme valid-category DC + AC with max quantizer: previously overflowed i32.
+        // Bitstream: DC `0` (s=0), AC `10` (s=10) + 10 ones (`1111111111` -> +1023), EOB `0`.
+        // Bits: 0_10_11111_11111_0_00 = 0b0101_1111, 0b1111_1000 = 0x5F, 0xF8.
+        let extreme_bits = [0x5F_u8, 0xF8, 0x00, 0x00];
+        let mut out4 = [0_u8; 16];
+        let mut dc_pred = 32_767_i32;
+        let mut br4 = BitReader::new(&extreme_bits, 0);
+        assert!(
+            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
+                .is_some()
+        );
+
+        let mut out2 = [0_u8; 4];
+        let mut dc_pred = 32_767_i32;
+        let mut br2 = BitReader::new(&extreme_bits, 0);
+        assert!(
+            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
+                .is_some()
+        );
+
+        // 2) DC predictor stepping out of [-32768, 32767] fails decode.
+        // Bits: DC `10` (s=1) + `1` (diff = +1), EOB `0` => 0b1010_0000 = 0xA0.
+        let dc_overflow_bits = [0xA0_u8, 0x00];
+        let mut dc_pred = 32_767_i32;
+        let mut br4 = BitReader::new(&dc_overflow_bits, 0);
+        assert!(
+            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
+                .is_none()
+        );
+        let mut dc_pred = 32_767_i32;
+        let mut br2 = BitReader::new(&dc_overflow_bits, 0);
+        assert!(
+            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
+                .is_none()
+        );
+
+        // 3) Invalid baseline DC category (s = 12) fails decode: bits `110...` = 0xC0.
+        let bad_dc_cat = [0xC0_u8, 0x00];
+        let mut dc_pred = 0;
+        let mut br4 = BitReader::new(&bad_dc_cat, 0);
+        assert!(
+            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
+                .is_none()
+        );
+        let mut dc_pred = 0;
+        let mut br2 = BitReader::new(&bad_dc_cat, 0);
+        assert!(
+            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
+                .is_none()
+        );
+
+        // 4) Invalid baseline AC category (s = 11) fails decode: DC `0` + AC `110` = 0b0110_0000 = 0x60.
+        let bad_ac_cat = [0x60_u8, 0x00];
+        let mut dc_pred = 0;
+        let mut br4 = BitReader::new(&bad_ac_cat, 0);
+        assert!(
+            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
+                .is_none()
+        );
+        let mut dc_pred = 0;
+        let mut br2 = BitReader::new(&bad_ac_cat, 0);
+        assert!(
+            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
+                .is_none()
+        );
     }
 }

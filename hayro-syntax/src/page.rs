@@ -260,32 +260,73 @@ impl<'a> Page<'a> {
         let decoded = if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
             convert_single(stream)
         } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
-            let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
+            let mut collected = Vec::new();
 
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            let decoded_streams: Vec<Vec<u8>> = if stream_objs.len() >= 2
-                && stream_objs.iter().map(|s| s.raw_data().len()).sum::<usize>() >= 65_536
             {
-                use rayon::prelude::*;
-                stream_objs
-                    .par_iter()
-                    .filter_map(|s| s.decoded_data().ok().map(alloc::borrow::Cow::into_owned))
-                    .collect()
-            } else {
-                stream_objs.into_iter().filter_map(convert_single).collect()
-            };
+                const MAX_BATCH_STREAMS: usize = 8;
+                const MAX_BATCH_RAW_BYTES: usize = 4 * 1024 * 1024;
+
+                let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
+                let total_raw: usize = stream_objs.iter().map(|s| s.raw_data().len()).sum();
+
+                if stream_objs.len() >= 2 && total_raw >= 65_536 {
+                    use rayon::prelude::*;
+
+                    let mut idx = 0;
+                    while idx < stream_objs.len() {
+                        let start = idx;
+                        let mut batch_raw = 0_usize;
+                        while idx < stream_objs.len() && idx - start < MAX_BATCH_STREAMS {
+                            let raw_len = stream_objs[idx].raw_data().len();
+                            if idx > start && batch_raw.saturating_add(raw_len) > MAX_BATCH_RAW_BYTES
+                            {
+                                break;
+                            }
+                            batch_raw = batch_raw.saturating_add(raw_len);
+                            idx += 1;
+                        }
+
+                        let batch = &stream_objs[start..idx];
+                        if batch.len() == 1 {
+                            if let Ok(data) = batch[0].decoded_data() {
+                                collected.extend_from_slice(&data);
+                                collected.push(b' ');
+                            }
+                        } else {
+                            let decoded_batch: Vec<Vec<u8>> = batch
+                                .par_iter()
+                                .filter_map(|s| {
+                                    s.decoded_data().ok().map(alloc::borrow::Cow::into_owned)
+                                })
+                                .collect();
+                            let batch_len: usize = decoded_batch.iter().map(|s| s.len() + 1).sum();
+                            collected.reserve(batch_len);
+                            for stream in decoded_batch {
+                                collected.extend_from_slice(&stream);
+                                // Streams must have at least one whitespace in-between.
+                                collected.push(b' ');
+                            }
+                        }
+                    }
+                } else {
+                    for stream in stream_objs {
+                        if let Ok(data) = stream.decoded_data() {
+                            collected.extend_from_slice(&data);
+                            // Streams must have at least one whitespace in-between.
+                            collected.push(b' ');
+                        }
+                    }
+                }
+            }
 
             #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-            let decoded_streams: Vec<Vec<u8>> =
-                stream_objs.into_iter().filter_map(convert_single).collect();
-
-            let total_len: usize = decoded_streams.iter().map(|s| s.len() + 1).sum();
-            let mut collected = Vec::with_capacity(total_len);
-
-            for stream in decoded_streams {
-                collected.extend_from_slice(&stream);
-                // Streams must have at least one whitespace in-between.
-                collected.push(b' ');
+            for stream in array.filter_iter::<Stream<'_>>() {
+                if let Ok(data) = stream.decoded_data() {
+                    collected.extend_from_slice(&data);
+                    // Streams must have at least one whitespace in-between.
+                    collected.push(b' ');
+                }
             }
 
             Some(collected)

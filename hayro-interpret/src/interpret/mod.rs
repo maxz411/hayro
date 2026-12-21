@@ -122,6 +122,55 @@ pub fn interpret_page<'a>(
 }
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn estimate_decoded_image_bytes(img: &ImageXObject<'_>) -> Option<u64> {
+    use hayro_syntax::object::dict::keys::{H, HEIGHT, MASK, SMASK, SMASK_IN_DATA, W, WIDTH};
+
+    let pixels = u64::from(img.width()).checked_mul(u64::from(img.height()))?;
+    // Decoded `ImageData` is either RGB (3 Bpp) or Luma (1 Bpp).
+    let main_bytes = pixels.checked_mul(3)?;
+    let dict = img.stream().dict();
+
+    let mask_stream_bytes = |stream: &Stream<'_>| -> Option<u64> {
+        let mask_dict = stream.dict();
+        let mw = mask_dict
+            .get::<u32>(W)
+            .or_else(|| mask_dict.get::<u32>(WIDTH))?;
+        let mh = mask_dict
+            .get::<u32>(H)
+            .or_else(|| mask_dict.get::<u32>(HEIGHT))?;
+        if mw == 0 || mh == 0 {
+            return None;
+        }
+        u64::from(mw).checked_mul(u64::from(mh))
+    };
+
+    let mask_bytes = if dict.get::<u8>(SMASK_IN_DATA) == Some(1) {
+        if let Some(smask) = dict.get::<Stream<'_>>(SMASK) {
+            // `resolve_matte` decodes `/SMask` ahead of `SMaskInData` when `/Matte` applies.
+            mask_stream_bytes(&smask)?.max(pixels)
+        } else if dict.contains_key(SMASK) {
+            return None;
+        } else {
+            pixels
+        }
+    } else if let Some(mask_stream) = dict
+        .get::<Stream<'_>>(SMASK)
+        .or_else(|| dict.get::<Stream<'_>>(MASK))
+    {
+        mask_stream_bytes(&mask_stream)?
+    } else if dict.get::<Array<'_>>(MASK).is_some() {
+        pixels
+    } else if dict.contains_key(SMASK) || dict.contains_key(MASK) {
+        // Unresolved or non-standard mask entry: size cannot be bounded.
+        return None;
+    } else {
+        0
+    };
+
+    main_bytes.checked_add(mask_bytes)
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn predecode_page_images<'a>(
     page: &Page<'a>,
     resources: &Resources<'a>,
@@ -133,6 +182,7 @@ fn predecode_page_images<'a>(
     use hayro_syntax::object::dict::keys::{IM, IMAGE, IMAGE_MASK, SUBTYPE, TR, TR2};
     use rayon::prelude::*;
     use std::ops::Deref;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const MAX_PREDECODE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -162,6 +212,7 @@ fn predecode_page_images<'a>(
     let mut jobs: Vec<(u128, (u32, u32), ImageXObject<'a>)> = Vec::new();
     let mut total_pixels: u64 = 0;
     let mut estimated_bytes: u64 = 0;
+    let silent_warning_sink: WarningSinkFn = Arc::new(|_| {});
 
     let mut ops = page.typed_operations();
     while let Some(op) = ops.next() {
@@ -242,12 +293,11 @@ fn predecode_page_images<'a>(
                         continue;
                     }
                 }
-                let warning_sink = context.settings.warning_sink.clone();
                 let object_cache = context.interpreter_cache.object_cache.clone();
                 let Some(img) = ImageXObject::new(
                     &stream,
                     |cs_name| context.get_color_space_with_key(resources, cs_name),
-                    &warning_sink,
+                    &silent_warning_sink,
                     &object_cache,
                     None,
                 ) else {
@@ -264,18 +314,24 @@ fn predecode_page_images<'a>(
                 let (xa, ya) = x_y_advances(&img_transform);
                 let tw = (xa.length() * w).ceil() as u32;
                 let th = (ya.length() * h).ceil() as u32;
-                let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
-                let bytes_per_px: u64 = if img.has_mask() { 4 } else { 3 };
-                let img_bytes = pixels.saturating_mul(bytes_per_px);
-                if estimated_bytes.saturating_add(img_bytes) > MAX_PREDECODE_BYTES {
+                let key = (img.cache_key(), (tw, th));
+                if seen.contains(&key) {
                     continue;
                 }
-                let key = (img.cache_key(), (tw, th));
-                if seen.insert(key) {
-                    total_pixels = total_pixels.saturating_add(pixels);
-                    estimated_bytes = estimated_bytes.saturating_add(img_bytes);
-                    jobs.push((key.0, key.1, img));
+                let Some(img_bytes) = estimate_decoded_image_bytes(&img) else {
+                    continue;
+                };
+                let Some(next_bytes) = estimated_bytes.checked_add(img_bytes) else {
+                    continue;
+                };
+                if next_bytes > MAX_PREDECODE_BYTES {
+                    continue;
                 }
+                let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
+                seen.insert(key);
+                total_pixels = total_pixels.saturating_add(pixels);
+                estimated_bytes = next_bytes;
+                jobs.push((key.0, key.1, img));
             }
             _ => {}
         }
@@ -287,8 +343,19 @@ fn predecode_page_images<'a>(
 
     let decoded: Vec<_> = jobs
         .into_par_iter()
-        .filter_map(|(cache_key, td, img)| {
+        .filter_map(|(cache_key, td, mut img)| {
+            // Stay silent in the prepass; if decoding emits any warning (for example on a
+            // damaged main stream or mask), drop the predecoded entry so the draw path
+            // runs once with the caller's warning sink.
+            let warned = Arc::new(AtomicBool::new(false));
+            let warned_flag = warned.clone();
+            img.warning_sink = Arc::new(move |_| {
+                warned_flag.store(true, Ordering::Relaxed);
+            });
             let dec = img.decoded_image(Some(td))?;
+            if warned.load(Ordering::Relaxed) {
+                return None;
+            }
             Some(((cache_key, td), dec))
         })
         .collect();
@@ -1064,5 +1131,222 @@ mod tests {
         let mut dev = ReentrantDevice(0);
         interpret_page(page, &mut ctx, &mut dev);
         assert_eq!(dev.0, 4);
+    }
+
+    #[test]
+    fn damaged_image_on_predecoded_page_reports_failure_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let header1 = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut good_img = Vec::from(&header1[..]);
+        good_img.resize(good_img.len() + 131_072, 128);
+        good_img.extend_from_slice(b"\nendstream");
+
+        let bad_jpeg = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Length 16 >>\nstream\nnot a valid jpeg\nendstream";
+
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &good_img,
+            bad_jpeg,
+        ]);
+
+        struct DecodeAllImages;
+        impl<'a> Device<'a> for DecodeAllImages {
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    r.with_rgba(|_, _| {}, Some((512, 256)));
+                }
+            }
+        }
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failures_cb = failures.clone();
+        let settings = InterpreterSettings {
+            warning_sink: Arc::new(move |w| {
+                if matches!(w, InterpreterWarning::ImageDecodeFailure) {
+                    failures_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            ..Default::default()
+        };
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            settings,
+        );
+        let mut dev = DecodeAllImages;
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+    }
+
+    fn build_flat_gray_baseline_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        // SOI
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        // DQT (id 0, 8-bit, all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1_u8; 64]);
+        // SOF0 (8-bit, 1 component, 1x1 sampling)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        // DHT DC table 0: single 1-bit code `0` -> symbol 0 (diff=0)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // DHT AC table 0: single 1-bit code `0` -> symbol 0 (EOB)
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+        out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // SOS
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+        // Each 8x8 block is two `0` bits (DC=0, AC=EOB).
+        let blocks = (usize::from(width).div_ceil(8)) * (usize::from(height).div_ceil(8));
+        let bytes = (blocks * 2).div_ceil(8);
+        out.resize(out.len() + bytes, 0x00);
+        // EOI
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn invalid_matte_uses_same_mask_resolution_in_serial_and_parallel() {
+        let mask_jpeg = build_flat_gray_baseline_jpeg(1024, 1024);
+
+        let build_case = |matte_clause: &str| {
+            let mask_header = format!(
+                "<< /Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode {matte_clause}/Length {} >>\nstream\n",
+                mask_jpeg.len()
+            );
+            let mut mask_obj = mask_header.into_bytes();
+            mask_obj.extend_from_slice(&mask_jpeg);
+            mask_obj.extend_from_slice(b"\nendstream");
+
+            // 512x512 RGB main image (>= 131_072 px so parallel mask join is taken).
+            let main_len = 512 * 512 * 3;
+            let main_header = format!(
+                "<< /Type /XObject /Subtype /Image /Width 512 /Height 512 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length {main_len} >>\nstream\n"
+            );
+            let mut main_obj = main_header.into_bytes();
+            main_obj.resize(main_obj.len() + main_len, 200);
+            main_obj.extend_from_slice(b"\nendstream");
+
+            let content = b"q 100 0 0 100 0 0 cm /Im1 Do Q";
+            let content_obj = format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                std::str::from_utf8(content).unwrap()
+            );
+            let pdf = build_pdf(&[
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+                content_obj.as_bytes(),
+                &main_obj,
+                &mask_obj,
+            ]);
+
+            struct CaptureMaskDims(Option<(u32, u32)>);
+            impl<'a> Device<'a> for CaptureMaskDims {
+                fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+                fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+                fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+                fn push_clip_path(&mut self, _: &ClipPath) {}
+                fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+                fn pop_clip(&mut self) {}
+                fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+                fn pop_transparency_group(&mut self) {}
+                fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                    if let Image::Raster(r) = img {
+                        r.with_rgba(
+                            |_, alpha| {
+                                self.0 = alpha.map(|a| (a.width, a.height));
+                            },
+                            Some((100, 100)),
+                        );
+                    }
+                }
+            }
+
+            let page = &pdf.pages()[0];
+            let cache = InterpreterCache::new();
+            let mut ctx = Context::new(
+                Affine::IDENTITY,
+                kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+                &cache,
+                page.xref(),
+                InterpreterSettings::default(),
+            );
+            let mut dev = CaptureMaskDims(None);
+            interpret_page(page, &mut ctx, &mut dev);
+            dev.0
+        };
+
+        // Invalid `/Matte [0.5]` (1 component for RGB) still uses the shared full-res policy.
+        assert_eq!(build_case("/Matte [0.5] "), Some((1024, 1024)));
+        // Without `/Matte`, the 1024x1024 JPEG mask is decoded reduced (1/4 -> 256x256).
+        assert_eq!(build_case(""), Some((256, 256)));
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn predecode_budget_charges_smask_dimensions_and_rejects_unbounded() {
+        let mask_big = b"<< /Type /XObject /Subtype /Image /Width 10000 /Height 10000 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
+        let img_with_big_mask = b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 5 0 R /Length 300 >>\nstream\n\nendstream";
+        let mask_no_dims = b"<< /Type /XObject /Subtype /Image /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream";
+        let img_with_unbounded_mask = b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 7 0 R /Length 300 >>\nstream\n\nendstream";
+
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Big 4 0 R /Unbounded 6 0 R >> >> >>",
+            img_with_big_mask,
+            mask_big,
+            img_with_unbounded_mask,
+            mask_no_dims,
+        ]);
+
+        let page = &pdf.pages()[0];
+        let cache = crate::cache::Cache::new();
+        let sink: WarningSinkFn = Arc::new(|_| {});
+
+        let big_stream = page
+            .resources()
+            .x_objects
+            .get::<Stream<'_>>(b"Big")
+            .unwrap();
+        let big_img = ImageXObject::new(&big_stream, |_| None, &sink, &cache, None).unwrap();
+        assert_eq!(
+            estimate_decoded_image_bytes(&big_img),
+            Some(10 * 10 * 3 + 10_000 * 10_000)
+        );
+
+        let unb_stream = page
+            .resources()
+            .x_objects
+            .get::<Stream<'_>>(b"Unbounded")
+            .unwrap();
+        let unb_img = ImageXObject::new(&unb_stream, |_| None, &sink, &cache, None).unwrap();
+        assert_eq!(estimate_decoded_image_bytes(&unb_img), None);
     }
 }
