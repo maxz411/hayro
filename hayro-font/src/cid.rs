@@ -542,8 +542,8 @@ pub(crate) fn read_encoding(
         Object::Stream(s) => {
             if let Some(base @ (Object::Name(_) | Object::Stream(_))) =
                 s.dict().get::<Object<'_>>(USE_CMAP)
+                && let Some(base) = read_encoding(&base, cmap_resolver, depth + 1)
             {
-                let base = read_encoding(&base, cmap_resolver, depth + 1)?;
                 return CMap::parse_with_base(&s.decoded_data().ok()?, base);
             }
 
