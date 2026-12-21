@@ -4,10 +4,10 @@ use crate::generated::{glyph_names, mac_os_roman, mac_roman, standard};
 use crate::program::{CmapPlatform, CmapSubtable, FontProgram, ProgramKind};
 use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
 use crate::{
-    Encoding, FallbackFontQuery, FontFlags, glyph_name_to_unicode, read_to_unicode,
+    Encoding, FallbackFontQuery, FontFlags, LazyToUnicode, glyph_name_to_unicode,
     strip_subset_prefix, unicode_from_name,
 };
-use hayro_cmap::{BfString, CMap};
+use hayro_cmap::BfString;
 use hayro_syntax::object::Array;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
@@ -15,17 +15,18 @@ use hayro_syntax::object::Object;
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::*;
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::ops::Deref;
 
 #[derive(Debug)]
 pub(crate) struct TrueTypeFont {
     kind: Kind,
-    to_unicode: Option<CMap>,
+    to_unicode: LazyToUnicode,
 }
 
 impl TrueTypeFont {
     pub(crate) fn new(dict: &Dict<'_>, loader: &FontLoader<'_>) -> Option<Self> {
-        let to_unicode = read_to_unicode(dict, loader.cmap_resolver);
+        let to_unicode = LazyToUnicode::new(dict, loader.cmap_resolver, None);
 
         if let Some(embedded) = EmbeddedKind::new(dict, loader) {
             return Some(Self {
@@ -34,7 +35,7 @@ impl TrueTypeFont {
             });
         }
 
-        let fallback = || {
+        let fallback = |to_unicode| {
             let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
             let fallback_query = FallbackFontQuery::new(dict, &descriptor);
             let standard_font = fallback_query.pick_standard_font();
@@ -46,7 +47,7 @@ impl TrueTypeFont {
                     true,
                     &loader.programs,
                 )?),
-                to_unicode: to_unicode.clone(),
+                to_unicode,
             })
         };
 
@@ -56,7 +57,7 @@ impl TrueTypeFont {
                 to_unicode,
             })
         } else {
-            fallback()
+            fallback(to_unicode)
         }
     }
 
@@ -152,7 +153,7 @@ impl TrueTypeFont {
     }
 
     pub(crate) fn char_code_to_unicode(&self, code: u32) -> Option<BfString> {
-        if let Some(to_unicode) = &self.to_unicode
+        if let Some(to_unicode) = self.to_unicode.get()
             && let Some(c) = to_unicode.lookup_bf_string(code)
         {
             return Some(c);
@@ -179,7 +180,7 @@ struct EmbeddedKind {
     font_flags: Option<FontFlags>,
     encoding: Encoding,
     differences: FxHashMap<u8, String>,
-    code_to_glyph: Box<[GlyphId; 256]>,
+    code_to_glyph: Box<[Cell<u32>; 256]>,
     postscript_name: Option<String>,
     is_zapf_dingbats: bool,
 }
@@ -205,24 +206,17 @@ impl EmbeddedKind {
             Some((StandardFont::ZapfDingBats, _))
         );
 
-        let mut kind = Self {
+        Some(Self {
             base_font,
             differences,
             widths,
             missing_width,
             font_flags,
             encoding,
-            code_to_glyph: Box::new([GlyphId::NOTDEF; 256]),
+            code_to_glyph: Box::new([const { Cell::new(u32::MAX) }; 256]),
             postscript_name,
             is_zapf_dingbats,
-        };
-        let base_font = kind.base_font.clone();
-        let subtables = base_font.cmap_subtables();
-        kind.code_to_glyph = Box::new(std::array::from_fn(|code| {
-            kind.lookup_glyph(code as u8, &subtables)
-        }));
-
-        Some(kind)
+        })
     }
 
     fn is_non_symbolic(&self) -> bool {
@@ -242,7 +236,15 @@ impl EmbeddedKind {
     }
 
     fn map_code(&self, code: u8) -> GlyphId {
-        self.code_to_glyph[code as usize]
+        let cell = &self.code_to_glyph[code as usize];
+        let cached = cell.get();
+        if cached != u32::MAX {
+            return GlyphId::new(cached);
+        }
+        let subtables = self.base_font.cmap_subtables();
+        let gid = self.lookup_glyph(code, &subtables);
+        cell.set(gid.to_u32());
+        gid
     }
 
     fn char_code_to_unicode(&self, code: u8) -> Option<BfString> {
@@ -281,9 +283,8 @@ impl EmbeddedKind {
                 if subtable.platform() == CmapPlatform::Windows && subtable.encoding_id() == 1 {
                     glyph = glyph.or_else(|| {
                         glyph_names::get(lookup)
-                            .map(|n| n.to_string())
-                            .or_else(|| unicode_from_name(lookup).map(|n| n.to_string()))
                             .and_then(|n| n.chars().next())
+                            .or_else(|| unicode_from_name(lookup))
                             .and_then(|c| subtable.map(u32::from(c)))
                             .filter(|g| *g != GlyphId::NOTDEF)
                     });

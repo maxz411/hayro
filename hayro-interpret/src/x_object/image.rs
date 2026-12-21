@@ -1,4 +1,4 @@
-use super::decode::{DecodedImage, DecodedMask, decode_image, decode_mask};
+use super::decode::{DecodedImage, DecodedMask, decode_image, decode_image_cropped, decode_mask};
 use super::xobject_oc;
 use crate::WarningSinkFn;
 use crate::cache::Cache;
@@ -9,7 +9,7 @@ use crate::interpret::state::ActiveTransferFunction;
 use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
 use hayro_syntax::object::dict::keys::*;
 use hayro_syntax::object::{Name, Object, Stream};
-use kurbo::Affine;
+use kurbo::{Affine, Rect};
 
 #[derive(Clone)]
 pub(crate) struct ImageXObject<'a> {
@@ -161,12 +161,13 @@ impl<'a> ImageXObject<'a> {
             soft_mask = None;
         }
 
-        device.push_transparency_group(
+        let image_bbox =
+            transform.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
+        device.push_image_transparency_group(
             context.fill_paint().alpha,
             std::mem::take(&mut soft_mask),
             blend_mode,
-            false,
-            false,
+            image_bbox,
         );
 
         // The transparency group already applies the fill alpha.
@@ -217,6 +218,18 @@ impl<'a> ImageXObject<'a> {
         decode_image(self, target_dimension)
     }
 
+    pub(crate) fn decoded_image_cropped(
+        &self,
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(DecodedImage, Option<(u32, u32)>)> {
+        if self.kind.is_mask() {
+            return None;
+        }
+
+        decode_image_cropped(self, target_dimension, source_crop)
+    }
+
     pub(crate) fn width(&self) -> u32 {
         self.width
     }
@@ -229,7 +242,7 @@ impl<'a> ImageXObject<'a> {
         &self.stream
     }
 
-    fn has_mask(&self) -> bool {
+    pub(crate) fn has_mask(&self) -> bool {
         let dict = self.stream.dict();
 
         dict.contains_key(SMASK_IN_DATA) || dict.contains_key(SMASK) || dict.contains_key(MASK)

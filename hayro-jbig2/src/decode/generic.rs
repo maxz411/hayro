@@ -378,13 +378,6 @@ macro_rules! decode_loop {
 
 impl Bitmap {
     #[inline(always)]
-    fn get_row_byte(&self, row: u32, byte_idx: usize) -> u32 {
-        let word_idx = byte_idx / WORD_BYTES as usize;
-        let shift = (WORD_BYTES as usize - 1 - byte_idx % WORD_BYTES as usize) * u8::BITS as usize;
-        ((self.data[row as usize * self.stride as usize + word_idx] >> shift) & 0xff) as u8 as u32
-    }
-
-    #[inline(always)]
     fn set_row_byte(&mut self, row: u32, byte_idx: usize, value: u8) {
         let word_idx = byte_idx / WORD_BYTES as usize;
         let shift = (WORD_BYTES as usize - 1 - byte_idx % WORD_BYTES as usize) * u8::BITS as usize;
@@ -440,55 +433,171 @@ macro_rules! decode_default_template_fast_loop {
 
             let has_prev2 = y >= 2;
             let has_prev1 = y >= 1;
+            let row_cur_base = y as usize * stride;
+            let row_prev1_base = y.saturating_sub(1) as usize * stride;
+            let row_prev2_base = y.saturating_sub(2) as usize * stride;
+
+            let get_byte = |data: &[Word], row_base: usize, byte_idx: usize| -> u32 {
+                let w = data[row_base + (byte_idx >> 2)];
+                let shift = (3 - (byte_idx & 3)) << 3;
+                (w >> shift) & 0xff
+            };
+
             let mut val_prev2 = if has_prev2 {
-                $bitmap.get_row_byte(y - 2, 0) << ($params).prev2_initial_shift
+                get_byte(&$bitmap.data, row_prev2_base, 0) << ($params).prev2_initial_shift
             } else {
                 0
             };
             let mut val_prev1 = if has_prev1 {
-                $bitmap.get_row_byte(y - 1, 0)
+                get_byte(&$bitmap.data, row_prev1_base, 0)
             } else {
                 0
             };
             let mut context = (val_prev2 & ($params).prev2_initial_mask)
                 | ((val_prev1 >> ($params).prev1_shift) & ($params).prev1_initial_mask);
 
-            let mut byte_idx = 0;
+            let mut byte_idx = 0_usize;
             while byte_idx < full_bytes {
-                if byte_idx % WORD_BYTES as usize == 0 && byte_idx + WORD_BYTES as usize <= full_bytes {
-                    let word = y as usize * stride + byte_idx / WORD_BYTES as usize;
+                if (byte_idx & 3) == 0 && byte_idx + 4 <= full_bytes {
+                    let word_idx = byte_idx >> 2;
                     let state = $contexts[context as usize];
                     let fill = if state.mps() == 1 { Word::MAX } else { 0 };
-                    let uniform = |row: usize| {
-                        if y as usize >= row {
-                            let start = word - row * stride;
-                            $bitmap.data[start] == fill && $bitmap.data[start + 1] == fill
-                        } else {
-                            fill == 0
+                    if context == fill & ($params).full_context {
+                        let max_words = ((full_bytes - byte_idx) >> 2).min($decoder.max_mps_words(state));
+                        if max_words > 0 {
+                            let need_prev2 = ($params).prev2_next_mask != 0;
+                            let mut run_words = 0_usize;
+                            while run_words < max_words {
+                                let wi = word_idx + run_words;
+                                let ok1 = if has_prev1 {
+                                    $bitmap.data[row_prev1_base + wi] == fill
+                                        && $bitmap.data[row_prev1_base + wi + 1] == fill
+                                } else {
+                                    fill == 0
+                                };
+                                if !ok1 {
+                                    break;
+                                }
+                                if need_prev2 {
+                                    let ok2 = if has_prev2 {
+                                        $bitmap.data[row_prev2_base + wi] == fill
+                                            && $bitmap.data[row_prev2_base + wi + 1] == fill
+                                    } else {
+                                        fill == 0
+                                    };
+                                    if !ok2 {
+                                        break;
+                                    }
+                                }
+                                run_words += 1;
+                            }
+                            if run_words > 0 {
+                                $decoder.consume_mps_words(state, run_words);
+                                $bitmap.data[row_cur_base + word_idx..row_cur_base + word_idx + run_words]
+                                    .fill(fill);
+                                val_prev1 = fill;
+                                val_prev2 = fill << ($params).prev2_initial_shift;
+                                byte_idx += run_words << 2;
+                                continue;
+                            }
                         }
-                    };
-                    if context == fill & ($params).full_context
-                        && uniform(1)
-                        && (($params).prev2_next_mask == 0 || uniform(2))
-                        && $decoder.decode_mps_run(state, WORD_BITS)
-                    {
-                        $bitmap.data[word] = fill;
-                        val_prev1 = fill;
-                        val_prev2 = fill << ($params).prev2_initial_shift;
-                        byte_idx += WORD_BYTES as usize;
-                        continue;
                     }
+
+                    // Decode 4 bytes into a single Word write.
+                    let mut cur_word: Word = 0;
+                    let next_w1 = if has_prev1 {
+                        let w_this = $bitmap.data[row_prev1_base + word_idx];
+                        let w_next = $bitmap.data[row_prev1_base + word_idx + 1];
+                        (u64::from(w_this) << 32) | u64::from(w_next)
+                    } else {
+                        0
+                    };
+                    let next_w2 = if has_prev2 {
+                        let w_this = $bitmap.data[row_prev2_base + word_idx];
+                        let w_next = $bitmap.data[row_prev2_base + word_idx + 1];
+                        (u64::from(w_this) << 32) | u64::from(w_next)
+                    } else {
+                        0
+                    };
+
+                    let prev2_mask = ($params).prev2_next_mask * 0xff;
+                    let prev1_mask = ($params).prev1_next_mask * 0xff;
+                    for sub in 0..4_usize {
+                        let shift = 48 - (sub << 3);
+                        val_prev2 = if has_prev2 {
+                            (val_prev2 << BYTE_BITS)
+                                | ((((next_w2 >> shift) & 0xff) as u32)
+                                    << ($params).prev2_initial_shift)
+                        } else {
+                            0
+                        };
+                        val_prev1 = if has_prev1 {
+                            (val_prev1 << BYTE_BITS) | (((next_w1 >> shift) & 0xff) as u32)
+                        } else {
+                            0
+                        };
+
+                        let incoming_prev2 = val_prev2 & prev2_mask;
+                        let incoming_prev1 = (val_prev1 >> ($params).prev1_shift) & prev1_mask;
+                        let uniform_color =
+                            if context == 0 && incoming_prev2 == 0 && incoming_prev1 == 0 {
+                                Some(0)
+                            } else if context == ($params).full_context
+                                && incoming_prev2 == prev2_mask
+                                && incoming_prev1 == prev1_mask
+                            {
+                                Some(1)
+                            } else {
+                                None
+                            };
+
+                        let byte = if let Some(color) = uniform_color {
+                            let state = $contexts[context as usize];
+                            if state.mps() == color && $decoder.decode_mps_run(state, BYTE_BITS) {
+                                if color == 1 { 0xff } else { 0 }
+                            } else {
+                                let mut b = 0_u8;
+                                for bit in (0..BYTE_BITS).rev() {
+                                    let pixel = $decoder.read_bit(&mut $contexts[context as usize]);
+                                    b |= (pixel as u8) << bit;
+                                    context = ((context & ($params).shift_mask) << 1)
+                                        | pixel
+                                        | ((val_prev2 >> bit) & ($params).prev2_next_mask)
+                                        | ((val_prev1 >> (bit + ($params).prev1_shift))
+                                            & ($params).prev1_next_mask);
+                                }
+                                b
+                            }
+                        } else {
+                            let mut b = 0_u8;
+                            for bit in (0..BYTE_BITS).rev() {
+                                let pixel = $decoder.read_bit(&mut $contexts[context as usize]);
+                                b |= (pixel as u8) << bit;
+                                context = ((context & ($params).shift_mask) << 1)
+                                    | pixel
+                                    | ((val_prev2 >> bit) & ($params).prev2_next_mask)
+                                    | ((val_prev1 >> (bit + ($params).prev1_shift))
+                                        & ($params).prev1_next_mask);
+                            }
+                            b
+                        };
+
+                        cur_word |= (byte as Word) << (24 - (sub << 3));
+                    }
+                    $bitmap.data[row_cur_base + word_idx] = cur_word;
+                    byte_idx += 4;
+                    continue;
                 }
 
                 val_prev2 = if has_prev2 {
                     (val_prev2 << BYTE_BITS)
-                        | ($bitmap.get_row_byte(y - 2, byte_idx + 1)
+                        | (get_byte(&$bitmap.data, row_prev2_base, byte_idx + 1)
                             << ($params).prev2_initial_shift)
                 } else {
                     0
                 };
                 val_prev1 = if has_prev1 {
-                    (val_prev1 << BYTE_BITS) | $bitmap.get_row_byte(y - 1, byte_idx + 1)
+                    (val_prev1 << BYTE_BITS) | get_byte(&$bitmap.data, row_prev1_base, byte_idx + 1)
                 } else {
                     0
                 };

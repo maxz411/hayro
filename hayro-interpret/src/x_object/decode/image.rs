@@ -17,19 +17,35 @@ pub(crate) fn decode_image(
     obj: &ImageXObject<'_>,
     target_dimension: Option<(u32, u32)>,
 ) -> Option<DecodedImage> {
-    ImageDecoder::new(obj, target_dimension)?.decode()
+    decode_image_cropped(obj, target_dimension, None).map(|(img, _)| img)
+}
+
+pub(crate) fn decode_image_cropped(
+    obj: &ImageXObject<'_>,
+    target_dimension: Option<(u32, u32)>,
+    source_crop: Option<(u32, u32, u32, u32)>,
+) -> Option<(DecodedImage, Option<(u32, u32)>)> {
+    let mut decoder = ImageDecoder::new(obj, target_dimension, source_crop)?;
+    let image = decoder.decode()?;
+    Some((image, decoder.applied_crop_origin))
 }
 
 struct ImageDecoder<'a, 'b> {
     obj: &'a ImageXObject<'b>,
     ctx: DecodeContext<'b>,
     target_dimension: Option<(u32, u32)>,
+    source_crop: Option<(u32, u32, u32, u32)>,
+    applied_crop_origin: Option<(u32, u32)>,
     color_key_mask: Option<SmallVec<[u16; 4]>>,
     decoded_color_key_mask: Option<LumaData>,
 }
 
 impl<'a, 'b> ImageDecoder<'a, 'b> {
-    fn new(obj: &'a ImageXObject<'b>, target_dimension: Option<(u32, u32)>) -> Option<Self> {
+    fn new(
+        obj: &'a ImageXObject<'b>,
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<Self> {
         let ctx = decode_context(obj, target_dimension)?;
         let color_key_mask = obj.stream.dict().get::<SmallVec<[u16; 4]>>(MASK);
 
@@ -37,12 +53,14 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             obj,
             ctx,
             target_dimension,
+            source_crop,
+            applied_crop_origin: None,
             color_key_mask,
             decoded_color_key_mask: None,
         })
     }
 
-    fn decode(mut self) -> Option<DecodedImage> {
+    fn decode(&mut self) -> Option<DecodedImage> {
         let mut image = self.decode_image()?;
         let alpha = self.decode_alpha(&mut image);
 
@@ -126,6 +144,33 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
 
             components
         };
+
+        if let Some((x0, y0, cw, ch)) = self.source_crop
+            && !self.obj.has_mask()
+            && self.color_key_mask.is_none()
+            && self.ctx.scale_factors == (1.0, 1.0)
+            && self.ctx.width == self.obj.width()
+            && self.ctx.height == self.obj.height()
+            && x0 + cw <= self.ctx.width
+            && y0 + ch <= self.ctx.height
+            && cw > 0
+            && ch > 0
+        {
+            let src_stride = self.ctx.width as usize * num_components;
+            let dst_stride = cw as usize * num_components;
+            let x_off = x0 as usize * num_components;
+            if components.len() >= src_stride * self.ctx.height as usize {
+                let mut cropped = Vec::with_capacity(dst_stride * ch as usize);
+                for row in y0 as usize..(y0 + ch) as usize {
+                    let start = row * src_stride + x_off;
+                    cropped.extend_from_slice(&components[start..start + dst_stride]);
+                }
+                components = cropped;
+                self.ctx.width = cw;
+                self.ctx.height = ch;
+                self.applied_crop_origin = Some((x0, y0));
+            }
+        }
 
         if self
             .obj

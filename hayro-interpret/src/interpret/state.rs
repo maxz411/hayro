@@ -255,14 +255,6 @@ pub(crate) struct CompositingState<'a> {
     pub(crate) blend_mode: BlendMode,
 }
 
-pub(crate) struct PaintData<'a> {
-    pub(crate) alpha: f32,
-    pub(crate) color: ColorComponents,
-    pub(crate) color_space: ColorSpace,
-    pub(crate) pattern: Option<Pattern<'a>>,
-    pub(crate) transfer_function: Option<ActiveTransferFunction>,
-}
-
 pub(crate) fn handle_gs<'a>(
     dict: &Dict<'a>,
     context: &mut Context<'a>,

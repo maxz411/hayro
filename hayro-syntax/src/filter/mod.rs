@@ -5,6 +5,8 @@ mod ccitt;
 #[cfg(feature = "images")]
 mod dct;
 #[cfg(feature = "images")]
+mod dct_reduced;
+#[cfg(feature = "images")]
 mod jbig2;
 #[cfg(feature = "images")]
 mod jpx;
@@ -17,7 +19,14 @@ use crate::object::Dict;
 use crate::object::Name;
 use crate::object::dict::keys::*;
 use crate::object::stream::{DecodeFailure, FilterResult, ImageDecodeParams};
+use alloc::vec::Vec;
 use core::ops::Deref;
+
+/// Decode a plain Flate-compressed stream with default parameters.
+#[doc(hidden)]
+pub fn decode_flate(data: &[u8]) -> Option<Vec<u8>> {
+    lzw_flate::flate::decode(data, &Dict::default())
+}
 
 /// A data filter.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

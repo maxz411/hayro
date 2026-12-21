@@ -28,8 +28,12 @@ impl<T: Clone> Group<T> {
         &mut self.items[*idx as usize].0
     }
 
+    #[inline(always)]
     fn truncate(&mut self, idx: u16) {
-        self.items.truncate(idx as usize + 1);
+        let target = idx as usize + 1;
+        if self.items.len() > target {
+            self.items.truncate(target);
+        }
     }
 }
 

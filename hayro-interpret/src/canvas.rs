@@ -25,6 +25,7 @@ impl Canvas {
         bounds(points).overlaps(self.bounds())
     }
 
+    #[inline]
     pub(crate) fn fill_triangle<const N: usize>(
         &mut self,
         points: [Point; 3],
@@ -39,14 +40,15 @@ impl Canvas {
             return;
         }
 
+        let inv_det = 1.0 / det;
         let mut dx = [0.0; N];
         let mut dy = [0.0; N];
 
         for c in 0..N {
             let d1 = (values[1][c] - values[0][c]) as f64;
             let d2 = (values[2][c] - values[0][c]) as f64;
-            dx[c] = ((d1 * e2.y - d2 * e1.y) / det) as f32;
-            dy[c] = ((d2 * e1.x - d1 * e2.x) / det) as f32;
+            dx[c] = ((d1 * e2.y - d2 * e1.y) * inv_det) as f32;
+            dy[c] = ((d2 * e1.x - d1 * e2.x) * inv_det) as f32;
         }
 
         let mut sorted = points;
@@ -55,7 +57,11 @@ impl Canvas {
 
         let first_row = pixel_index(top.y, self.height);
         let end_row = pixel_index(bottom.y, self.height);
+        if first_row >= end_row {
+            return;
+        }
 
+        let width = self.width;
         for y in first_row..end_row {
             let center_y = y as f64 + 0.5;
             let long = edge_x(top, bottom, center_y);
@@ -65,8 +71,8 @@ impl Canvas {
                 edge_x(middle, bottom, center_y)
             };
 
-            let start = pixel_index(long.min(short), self.width);
-            let end = pixel_index(long.max(short), self.width);
+            let start = pixel_index(long.min(short), width);
+            let end = pixel_index(long.max(short), width);
 
             if start >= end {
                 continue;
@@ -80,7 +86,8 @@ impl Canvas {
                     values[0][c] + (dx[c] as f64 * offset_x + dy[c] as f64 * offset_y) as f32;
             }
 
-            for pixel in &mut self.pixels[y * self.width + start..y * self.width + end] {
+            let row_start = y * width;
+            for pixel in &mut self.pixels[row_start + start..row_start + end] {
                 *pixel = shade(&value);
 
                 for c in 0..N {

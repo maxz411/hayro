@@ -56,6 +56,11 @@ impl<'a, 'b> StencilImage<'a, 'b> {
     pub fn height(&self) -> u32 {
         self.image_xobject.height()
     }
+
+    #[doc(hidden)]
+    pub fn paint(&self) -> &Paint<'a> {
+        &self.paint
+    }
 }
 
 impl CacheKey for StencilImage<'_, '_> {
@@ -79,6 +84,23 @@ impl RasterImage<'_> {
         }
     }
 
+    #[doc(hidden)]
+    pub fn with_rgba_cropped(
+        &self,
+        func: impl FnOnce(ImageData, Option<LumaData>, Option<(u32, u32)>),
+        target_dimension: Option<(u32, u32)>,
+        source_crop: Option<(u32, u32, u32, u32)>,
+    ) {
+        if let Some((decoded, origin)) = self.0.decoded_image_cropped(target_dimension, source_crop) {
+            func(decoded.image, decoded.alpha, origin);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn has_mask(&self) -> bool {
+        self.0.has_mask()
+    }
+
     /// Return the underlying image stream.
     pub fn stream(&self) -> &Stream<'_> {
         self.0.stream()
@@ -93,6 +115,11 @@ impl RasterImage<'_> {
     #[doc(hidden)]
     pub fn height(&self) -> u32 {
         self.0.height()
+    }
+
+    #[doc(hidden)]
+    pub fn has_transfer_function(&self) -> bool {
+        self.0.transfer_function.is_some()
     }
 }
 

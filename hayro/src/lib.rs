@@ -32,7 +32,7 @@ This crate has two default features:
 #![deny(missing_docs)]
 
 use fearless_simd::Level;
-use glyph_cache::GlyphCache;
+use glyph_cache::{GlyphCache, OutlineGlyphKey};
 use hayro_interpret::Device;
 use hayro_interpret::FillRule;
 use hayro_interpret::InterpreterCache;
@@ -43,6 +43,7 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt};
 use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, SoftMask};
 use hayro_interpret::{ClipPath, interpret_page};
+use image::{ImageCache, PlanCache};
 use kurbo::{Affine, BezPath, Rect};
 use pic_scale::Scaler;
 use rustc_hash::FxHashMap;
@@ -67,14 +68,17 @@ mod image;
 mod mask;
 mod paint;
 mod path;
+mod scale;
 mod tiling;
 
-type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
+type OutlineCache = FxHashMap<(OutlineGlyphKey, u32), Option<Rc<BezPath>>>;
 
 pub(crate) struct GlobalState {
     level: Level,
     outline_cache: Rc<RefCell<OutlineCache>>,
     glyph_cache: Rc<RefCell<GlyphCache>>,
+    image_cache: Rc<RefCell<ImageCache>>,
+    plan_cache: Rc<RefCell<PlanCache>>,
     hinting_cache: HintingCache,
     scaler: Scaler,
     force_image_interpolation: bool,
@@ -89,6 +93,8 @@ impl GlobalState {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
             glyph_cache: cache.glyph_cache.clone(),
+            image_cache: cache.image_cache.clone(),
+            plan_cache: cache.plan_cache.clone(),
             hinting_cache: cache.hinting_cache.clone(),
             scaler: Scaler::new(image::RESAMPLING_FUNCTION),
             force_image_interpolation: settings.force_image_interpolation,
@@ -105,6 +111,10 @@ pub(crate) struct Renderer<'a> {
     pub(crate) inside_pattern: bool,
     pub(crate) soft_mask_cache: FxHashMap<u128, Mask>,
     pub(crate) in_type3_glyph: bool,
+    pub(crate) clip_stack: Vec<Option<Rect>>,
+    pub(crate) has_soft_mask: bool,
+    pub(crate) path_scratch: BezPath,
+    pub(crate) last_solid_paint: Option<[u8; 4]>,
 }
 
 impl<'r> Renderer<'r> {
@@ -115,6 +125,10 @@ impl<'r> Renderer<'r> {
             inside_pattern: false,
             soft_mask_cache: FxHashMap::default(),
             in_type3_glyph: false,
+            clip_stack: Vec::new(),
+            has_soft_mask: false,
+            path_scratch: BezPath::new(),
+            last_solid_paint: None,
         }
     }
 
@@ -169,6 +183,16 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         Self::push_transparency_group(self, opacity, mask, blend_mode);
     }
 
+    fn push_image_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+        bbox: Rect,
+    ) {
+        Self::push_image_transparency_group(self, opacity, mask, blend_mode, bbox);
+    }
+
     fn pop_clip(&mut self) {
         Self::pop_clip(self);
     }
@@ -202,6 +226,8 @@ pub struct RenderCache<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: Rc<RefCell<OutlineCache>>,
     pub(crate) glyph_cache: Rc<RefCell<GlyphCache>>,
+    pub(crate) image_cache: Rc<RefCell<ImageCache>>,
+    pub(crate) plan_cache: Rc<RefCell<PlanCache>>,
     pub(crate) hinting_cache: HintingCache,
 }
 
@@ -212,6 +238,8 @@ impl<'a> RenderCache<'a> {
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(FxHashMap::default())),
             glyph_cache: Rc::new(RefCell::new(GlyphCache::default())),
+            image_cache: Rc::new(RefCell::new(ImageCache::default())),
+            plan_cache: Rc::new(RefCell::new(PlanCache::default())),
             hinting_cache: HintingCache::new(),
         }
     }
@@ -336,6 +364,9 @@ pub fn render_into<'a>(
     if clip_crop_box {
         device.ctx.set_transform(transform);
         device.ctx.push_clip_rect(&crop_box);
+        device
+            .clip_stack
+            .push(axis_aligned.then_some(transform.transform_rect_bbox(crop_box)));
     }
 
     interpret_page(page, &mut state, &mut device);

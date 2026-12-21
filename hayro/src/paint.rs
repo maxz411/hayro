@@ -18,13 +18,20 @@ impl Renderer<'_> {
         path_bbox: impl Fn() -> Rect,
         is_stroke: bool,
     ) -> Option<BezPath> {
-        let mut paint_transform = Affine::IDENTITY;
         let mut clip_path = None;
+        let paint_transform;
 
-        let paint: PaintType = match paint.clone() {
+        let paint: PaintType = match paint {
             Paint::Color(c) => {
-                let c = c.to_rgba().to_rgba8();
-                AlphaColor::from_rgba8(c[0], c[1], c[2], c[3]).into()
+                let rgba = c.to_rgba().to_rgba8();
+                if self.last_solid_paint == Some(rgba) {
+                    return None;
+                }
+                self.last_solid_paint = Some(rgba);
+                self.ctx.set_paint_transform(Affine::IDENTITY);
+                self.ctx
+                    .set_paint(AlphaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+                return None;
             }
             Paint::Pattern(p) => {
                 let path_transform = self.ctx.transform();
@@ -45,7 +52,7 @@ impl Renderer<'_> {
                     ))
                 };
 
-                match *p {
+                match p.as_ref() {
                     Pattern::Shading(s) => {
                         const NATIVE_GRADIENT_TOLERANCE: f32 = 0.01;
 
@@ -127,7 +134,7 @@ impl Renderer<'_> {
                         }
                     }
                     Pattern::Tiling(t) => {
-                        let (image, transform) = self.tiling_paint(&t, bbox);
+                        let (image, transform) = self.tiling_paint(t, bbox);
                         paint_transform = path_transform.inverse() * transform;
 
                         PaintType::Image(image)
@@ -136,6 +143,7 @@ impl Renderer<'_> {
             }
         };
 
+        self.last_solid_paint = None;
         self.ctx.set_paint_transform(paint_transform);
         self.ctx.set_paint(paint);
 

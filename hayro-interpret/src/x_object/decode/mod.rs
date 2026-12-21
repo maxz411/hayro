@@ -1,7 +1,7 @@
 mod image;
 mod mask;
 
-pub(crate) use image::{DecodedImage, decode_image};
+pub(crate) use image::{DecodedImage, decode_image, decode_image_cropped};
 pub(crate) use mask::{DecodedMask, decode_mask};
 
 use crate::InterpreterWarning;
@@ -36,11 +36,21 @@ fn decode_context<'a>(
     let color_space = obj.color_space.clone();
     let is_indexed = obj.color_space.as_ref().is_some_and(|cs| cs.is_indexed());
 
+    let has_exact_res_mask = dict.get::<Array<'_>>(MASK).is_some()
+        || dict
+            .get::<hayro_syntax::object::Stream<'_>>(SMASK)
+            .and_then(|s| s.dict().get::<Array<'_>>(MATTE))
+            .is_some();
+
     let decode_params = ImageDecodeParams {
         is_indexed,
         bpc: dict_bpc,
         num_components: color_space.as_ref().map(|c| c.num_components()),
-        target_dimension,
+        target_dimension: if has_exact_res_mask {
+            None
+        } else {
+            target_dimension
+        },
         width: obj.width(),
         height: obj.height(),
     };

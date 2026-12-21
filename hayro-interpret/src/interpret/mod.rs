@@ -186,6 +186,8 @@ pub fn interpret<'a>(
 ) {
     let num_states = context.num_states();
     let mut font_dict_cache = FxHashMap::<Name<'a>, Dict<'a>>::default();
+    let mut cs_cache = FxHashMap::<Name<'a>, Option<ColorSpace>>::default();
+    let mut gs_cache = FxHashMap::<Name<'a>, Option<Dict<'a>>>::default();
 
     context.save_state();
 
@@ -336,7 +338,14 @@ pub fn interpret<'a>(
                 close_path(context);
             }
             TypedInstruction::SetGraphicsState(gs) => {
-                if let Some(gs) = resources.get_ext_g_state(gs.0) {
+                let gs_dict = if let Some(cached) = gs_cache.get(gs.0) {
+                    cached.clone()
+                } else {
+                    let resolved = resources.get_ext_g_state(gs.0);
+                    gs_cache.insert(gs.0.clone(), resolved.clone());
+                    resolved
+                };
+                if let Some(gs) = gs_dict {
                     handle_gs(&gs, context, resources);
                 }
             }
@@ -370,10 +379,12 @@ pub fn interpret<'a>(
             TypedInstruction::ColorSpaceStroke(c) => {
                 let cs = if let Some(named) = ColorSpace::new_from_name(c.0) {
                     named
+                } else if let Some(cached) = cs_cache.get(c.0) {
+                    cached.clone().unwrap_or(ColorSpace::device_gray())
                 } else {
-                    context
-                        .get_color_space(resources, c.0)
-                        .unwrap_or(ColorSpace::device_gray())
+                    let resolved = context.get_color_space(resources, c.0);
+                    cs_cache.insert(c.0.clone(), resolved.clone());
+                    resolved.unwrap_or(ColorSpace::device_gray())
                 };
 
                 if !cs.is_pattern() {
@@ -385,10 +396,12 @@ pub fn interpret<'a>(
             TypedInstruction::ColorSpaceNonStroke(c) => {
                 let cs = if let Some(named) = ColorSpace::new_from_name(c.0) {
                     named
+                } else if let Some(cached) = cs_cache.get(c.0) {
+                    cached.clone().unwrap_or(ColorSpace::device_gray())
                 } else {
-                    context
-                        .get_color_space(resources, c.0)
-                        .unwrap_or(ColorSpace::device_gray())
+                    let resolved = context.get_color_space(resources, c.0);
+                    cs_cache.insert(c.0.clone(), resolved.clone());
+                    resolved.unwrap_or(ColorSpace::device_gray())
                 };
 
                 if !cs.is_pattern() {

@@ -101,6 +101,26 @@ impl EncodedShadingPattern {
         self.finish(self.color_space.to_rgba(components, 1.0).components())
     }
 
+    pub(crate) fn convert_batch(&self, encoded: &[u8], count: usize, out: &mut Vec<[f32; 4]>) {
+        use crate::color::ToRgb;
+
+        out.clear();
+        out.reserve(count);
+
+        let mut rgb = vec![0_u8; count * 3];
+        if self.color_space.convert(encoded, &mut rgb).is_some() {
+            let alpha = if self.color_space.is_none() { 0.0 } else { 1.0 };
+            for px in rgb.as_chunks::<3>().0 {
+                let c = AlphaColor::from_rgba8(px[0], px[1], px[2], if alpha == 0.0 { 0 } else { 255 })
+                    .components();
+                out.push(self.finish(c));
+            }
+        } else {
+            let black = self.finish(AlphaColor::BLACK.components());
+            out.resize(count, black);
+        }
+    }
+
     pub(crate) fn eval(&self, function: &ShadingFunction, input: &[f32]) -> [f32; 4] {
         let mut out = [0.0; MAX_COMPONENTS];
         let out = &mut out[..function.num_outputs()];

@@ -33,6 +33,12 @@ pub(crate) fn apply_inverse(
         bail!(ColorError::Mct);
     }
 
+    let offsets = [
+        (1_u32 << (component_infos[0].size_info.precision - 1)) as f32,
+        (1_u32 << (component_infos[1].size_info.precision - 1)) as f32,
+        (1_u32 << (component_infos[2].size_info.precision - 1)) as f32,
+    ];
+
     for ((c0, c1), c2) in s0
         .container
         .chunks_mut(CHUNK)
@@ -41,14 +47,20 @@ pub(crate) fn apply_inverse(
     {
         cancel.check()?;
 
-        apply_inner(transform, c0, c1, c2);
+        apply_inner(transform, c0, c1, c2, offsets);
     }
 
     Ok(())
 }
 
-fn apply_inner(transform: WaveletTransform, s0: &mut [f32], s1: &mut [f32], s2: &mut [f32]) {
-    dispatch!(Level::new(), simd => apply_inner_impl(simd, transform, s0, s1, s2));
+fn apply_inner(
+    transform: WaveletTransform,
+    s0: &mut [f32],
+    s1: &mut [f32],
+    s2: &mut [f32],
+    offsets: [f32; 3],
+) {
+    dispatch!(Level::new(), simd => apply_inner_impl(simd, transform, s0, s1, s2, offsets));
 }
 
 #[inline(always)]
@@ -58,7 +70,12 @@ fn apply_inner_impl<S: Simd>(
     s0: &mut [f32],
     s1: &mut [f32],
     s2: &mut [f32],
+    offsets: [f32; 3],
 ) {
+    let off0 = f32x8::splat(simd, offsets[0]);
+    let off1 = f32x8::splat(simd, offsets[1]);
+    let off2 = f32x8::splat(simd, offsets[2]);
+
     match transform {
         WaveletTransform::Irreversible97 => {
             for ((y0, y1), y2) in s0
@@ -72,12 +89,12 @@ fn apply_inner_impl<S: Simd>(
                 let y_1 = f32x8::from_slice(simd, y1);
                 let y_2 = f32x8::from_slice(simd, y2);
 
-                let i0 = y_2.mul_add(f32x8::splat(simd, 1.402), y_0);
+                let i0 = y_2.mul_add(f32x8::splat(simd, 1.402), y_0) + off0;
                 let i1 = y_2.mul_add(
                     f32x8::splat(simd, -0.71414),
                     y_1.mul_add(f32x8::splat(simd, -0.34413), y_0),
-                );
-                let i2 = y_1.mul_add(f32x8::splat(simd, 1.772), y_0);
+                ) + off1;
+                let i2 = y_1.mul_add(f32x8::splat(simd, 1.772), y_0) + off2;
 
                 i0.store(y0);
                 i1.store(y1);
@@ -97,11 +114,11 @@ fn apply_inner_impl<S: Simd>(
                 let y_2 = f32x8::from_slice(simd, y2);
 
                 let i1 = y_0 - ((y_2 + y_1) * 0.25).floor();
-                let i0 = y_2 + i1;
-                let i2 = y_1 + i1;
+                let i0 = y_2 + i1 + off0;
+                let i2 = y_1 + i1 + off2;
 
                 i0.store(y0);
-                i1.store(y1);
+                (i1 + off1).store(y1);
                 i2.store(y2);
             }
         }

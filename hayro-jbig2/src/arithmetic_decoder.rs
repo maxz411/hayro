@@ -49,7 +49,8 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[inline(always)]
     fn read_byte(&mut self) {
-        if self.current_byte() == 0xff {
+        let b0 = self.current_byte();
+        if b0 == 0xff {
             let b1 = self.next_byte();
 
             if b1 > 0x8f {
@@ -60,15 +61,16 @@ impl<'a> ArithmeticDecoder<'a> {
                 self.c = self
                     .c
                     .wrapping_add(0xfe00)
-                    .wrapping_sub((self.current_byte() as u32) << 9);
+                    .wrapping_sub((b1 as u32) << 9);
                 self.shift_count = 7;
             }
         } else {
             self.base_pointer += 1;
+            let next = self.current_byte();
             self.c = self
                 .c
                 .wrapping_add(0xff00)
-                .wrapping_sub((self.current_byte() as u32) << 8);
+                .wrapping_sub((next as u32) << 8);
             self.shift_count = 8;
         }
     }
@@ -119,7 +121,7 @@ impl<'a> ArithmeticDecoder<'a> {
 
     #[inline(always)]
     pub(crate) fn decode(&mut self, context: &mut ArithmeticDecoderContext) -> u32 {
-        let qe_entry = &QE_TABLE[context.index() as usize];
+        let qe_entry = &QE_TABLE[(context.index() & 63) as usize];
 
         self.a -= qe_entry.qe;
 
@@ -151,7 +153,7 @@ impl<'a> ArithmeticDecoder<'a> {
     // Decodes `count` MPS at once if none would renormalize; otherwise decodes nothing and returns false.
     #[inline(always)]
     pub(crate) fn decode_mps_run(&mut self, context: ArithmeticDecoderContext, count: u32) -> bool {
-        let total_qe = QE_TABLE[context.index() as usize].qe * count;
+        let total_qe = QE_TABLE[(context.index() & 63) as usize].qe * count;
         let floor = ((self.c >> 16) + 1).max(0x8000);
 
         if self.a >= floor + total_qe {
@@ -160,6 +162,23 @@ impl<'a> ArithmeticDecoder<'a> {
         } else {
             false
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn max_mps_words(&self, context: ArithmeticDecoderContext) -> usize {
+        let word_qe = QE_TABLE[(context.index() & 63) as usize].qe * 32;
+        let floor = ((self.c >> 16) + 1).max(0x8000);
+        let slack = self.a.saturating_sub(floor);
+        if slack < word_qe {
+            0
+        } else {
+            (slack / word_qe) as usize
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume_mps_words(&mut self, context: ArithmeticDecoderContext, words: usize) {
+        self.a -= QE_TABLE[(context.index() & 63) as usize].qe * 32 * (words as u32);
     }
 
     #[inline(always)]
@@ -212,6 +231,13 @@ struct QeData {
     switch: bool,
 }
 
+const DUMMY_QE: QeData = QeData {
+    qe: 0x5601,
+    nmps: 46,
+    nlps: 46,
+    switch: false,
+};
+
 macro_rules! qe {
     ($($qe:expr, $nmps:expr, $nlps:expr, $switch:expr),+ $(,)?) => {
         [
@@ -222,13 +248,17 @@ macro_rules! qe {
                     nlps: $nlps,
                     switch: $switch,
                 }
-            ),+
+            ),+,
+            DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE,
+            DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE, DUMMY_QE,
+            DUMMY_QE,
         ]
     };
 }
 
+// 64 entries so `& 63` eliminates bounds checks in `decode`.
 #[rustfmt::skip]
-static QE_TABLE: [QeData; 47] = qe!(
+static QE_TABLE: [QeData; 64] = qe!(
     0x5601, 1, 1, true,
     0x3401, 2, 6, false,
     0x1801, 3, 9, false,

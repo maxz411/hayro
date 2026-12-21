@@ -34,21 +34,27 @@ pub(crate) fn append_text_string<'a>(
 
     let bytes = text.as_bytes();
 
-    let show_glyphs = matches!(font, TextStateFont::Font(_))
-        || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii());
+    let show_glyphs = ctx.ocg_state.is_visible()
+        && (matches!(font, TextStateFont::Font(_))
+            || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii()));
 
     let mut cur_idx = 0;
     while cur_idx < bytes.len() {
         let code = font.read_code(bytes, cur_idx);
         cur_idx += code.len as usize;
 
-        if show_glyphs && ctx.ocg_state.is_visible() {
+        if show_glyphs {
             let origin_displacement = font.origin_displacement(code);
             let glyph_id = font.map_code(code);
-            let transform = ctx.text_state().full_transform()
-                * Affine::scale(1.0 / UNITS_PER_EM as f64)
-                * Affine::translate(origin_displacement)
-                * Affine::scale_non_uniform(font.glyph_stretch(glyph_id, code), 1.0);
+            let stretch = font.glyph_stretch(glyph_id, code);
+            let mut transform =
+                ctx.text_state().full_transform() * Affine::scale(1.0 / UNITS_PER_EM as f64);
+            if origin_displacement.x != 0.0 || origin_displacement.y != 0.0 {
+                transform *= Affine::translate(origin_displacement);
+            }
+            if stretch != 1.0 {
+                transform *= Affine::scale_non_uniform(stretch, 1.0);
+            }
             let glyph = get_glyph(&font, glyph_id, code, ctx, resources);
 
             ctx.glyph_scratch.push(PositionedGlyph { glyph, transform });
@@ -74,14 +80,28 @@ pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device
     }
 
     let render_mode = ctx.text_state().render_mode;
-    let stroke_props = ctx.stroke_props().clone();
-    let fill_props = ctx.draw_props(false);
-    let stroke_draw_props = ctx.draw_props(true);
+    let is_type3 = matches!(&*ctx.glyph_scratch[0], Glyph::Type3(_));
 
     let writing_mode = if ctx.text_state().font_horizontal() {
         WritingMode::Horizontal
     } else {
         WritingMode::Vertical
+    };
+
+    let fill_props = match render_mode {
+        TextRenderingMode::Stroke | TextRenderingMode::StrokeAndClip if !is_type3 => None,
+        _ => Some(ctx.draw_props(false)),
+    };
+    let stroke_props = match render_mode {
+        TextRenderingMode::Stroke
+        | TextRenderingMode::StrokeAndClip
+        | TextRenderingMode::FillStroke
+        | TextRenderingMode::FillAndStrokeAndClip
+            if !is_type3 =>
+        {
+            Some((ctx.draw_props(true), ctx.stroke_props().clone()))
+        }
+        _ => None,
     };
 
     let clip_path = {
@@ -109,24 +129,38 @@ pub(crate) fn show_glyph_run<'a>(ctx: &mut Context<'a>, device: &mut impl Device
         match render_mode {
             TextRenderingMode::Invisible => {
                 // Invisible text still reaches the device, e.g. for text extraction.
-                device.draw_glyph_run(&run, fill_props, &DrawMode::Invisible);
+                device.draw_glyph_run(&run, fill_props.unwrap(), &DrawMode::Invisible);
             }
             TextRenderingMode::Clip => {
                 // TODO: Pass clipping-only text with its own draw mode, so that devices
                 // can tell it apart from invisible text.
-                device.draw_glyph_run(&run, fill_props, &DrawMode::Invisible);
+                device.draw_glyph_run(&run, fill_props.unwrap(), &DrawMode::Invisible);
             }
-            _ if matches!(&*run.glyphs[0], Glyph::Type3(_)) => {
-                device.draw_glyph_run(&run, fill_props, &DrawMode::Fill(FillRule::NonZero));
+            _ if is_type3 => {
+                device.draw_glyph_run(
+                    &run,
+                    fill_props.unwrap(),
+                    &DrawMode::Fill(FillRule::NonZero),
+                );
             }
             TextRenderingMode::Fill | TextRenderingMode::FillAndClip => {
-                device.draw_glyph_run(&run, fill_props, &DrawMode::Fill(FillRule::NonZero));
+                device.draw_glyph_run(
+                    &run,
+                    fill_props.unwrap(),
+                    &DrawMode::Fill(FillRule::NonZero),
+                );
             }
             TextRenderingMode::Stroke | TextRenderingMode::StrokeAndClip => {
+                let (stroke_draw_props, stroke_props) = stroke_props.unwrap();
                 device.draw_glyph_run(&run, stroke_draw_props, &DrawMode::Stroke(stroke_props));
             }
             TextRenderingMode::FillStroke | TextRenderingMode::FillAndStrokeAndClip => {
-                device.draw_glyph_run(&run, fill_props, &DrawMode::Fill(FillRule::NonZero));
+                let (stroke_draw_props, stroke_props) = stroke_props.unwrap();
+                device.draw_glyph_run(
+                    &run,
+                    fill_props.unwrap(),
+                    &DrawMode::Fill(FillRule::NonZero),
+                );
                 device.draw_glyph_run(&run, stroke_draw_props, &DrawMode::Stroke(stroke_props));
             }
         }

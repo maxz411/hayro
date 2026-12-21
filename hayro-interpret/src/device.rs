@@ -27,6 +27,17 @@ pub trait Device<'a> {
         isolated: bool,
         knockout: bool,
     );
+    /// Push a transparency group bounded to an image's device-space rectangle.
+    #[doc(hidden)]
+    fn push_image_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend_mode: BlendMode,
+        _bbox: Rect,
+    ) {
+        self.push_transparency_group(opacity, mask, blend_mode, false, false);
+    }
     /// Draw a run of positioned glyphs.
     fn draw_glyph_run(
         &mut self,

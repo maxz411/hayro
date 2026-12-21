@@ -1,8 +1,8 @@
 use crate::GlyphId;
 use crate::true_type::{Width, read_encoding, read_widths};
 use crate::util::{CacheKey, hash128};
-use crate::{CMapResolverFn, Encoding, UNITS_PER_EM, glyph_name_to_unicode, read_to_unicode};
-use hayro_cmap::{BfString, CMap};
+use crate::{CMapResolverFn, Encoding, LazyToUnicode, UNITS_PER_EM, glyph_name_to_unicode};
+use hayro_cmap::BfString;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Stream;
 use hayro_syntax::object::dict::keys::{CHAR_PROCS, FONT_MATRIX, RESOURCES};
@@ -71,10 +71,11 @@ pub struct Type3Font<'a> {
     encoding: Encoding,
     encodings: FxHashMap<u8, String>,
     dict: Dict<'a>,
+    resources: Option<Dict<'a>>,
     char_procs: FxHashMap<String, Stream<'a>>,
     glyph_names: Vec<String>,
     matrix: Affine,
-    to_unicode: Option<CMap>,
+    to_unicode: LazyToUnicode,
 }
 
 impl<'a> Type3Font<'a> {
@@ -85,7 +86,7 @@ impl<'a> Type3Font<'a> {
 
     /// Return the resources of the font.
     pub fn resources(&self) -> Option<Dict<'a>> {
-        self.dict.get(RESOURCES)
+        self.resources.clone()
     }
 
     pub(crate) fn new(dict: &Dict<'a>, cmap_resolver: &CMapResolverFn) -> Option<Self> {
@@ -110,7 +111,8 @@ impl<'a> Type3Font<'a> {
             procs
         };
 
-        let to_unicode = read_to_unicode(dict, cmap_resolver);
+        let to_unicode = LazyToUnicode::new(dict, cmap_resolver, None);
+        let resources = dict.get(RESOURCES);
 
         // Glyph IDs are indices into `glyph_names` plus one, keeping 0 for `.notdef`.
         let mut glyph_names = char_procs.keys().cloned().collect::<Vec<_>>();
@@ -125,6 +127,7 @@ impl<'a> Type3Font<'a> {
             encodings,
             matrix,
             dict: dict.clone(),
+            resources,
             to_unicode,
         })
     }
@@ -145,7 +148,7 @@ impl<'a> Type3Font<'a> {
     }
 
     pub(crate) fn char_code_to_unicode(&self, char_code: u32) -> Option<BfString> {
-        if let Some(to_unicode) = &self.to_unicode
+        if let Some(to_unicode) = self.to_unicode.get()
             && let Some(c) = to_unicode.lookup_bf_string(char_code)
         {
             // Some PDFs wrongly map codes to U+0000 in `ToUnicode`.

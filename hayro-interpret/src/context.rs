@@ -4,7 +4,7 @@ use crate::convert::convert_transform;
 use crate::font::{FontCache, PositionedGlyph, StandardFont};
 use crate::interpret::stack::StateStack;
 use crate::interpret::state::{
-    ClipType, CompositingState, PaintData, PaintState, State, TextState, TextStateFont,
+    ClipType, CompositingState, PaintState, State, TextState, TextStateFont,
 };
 use crate::ocg::OcgState;
 use crate::util::{BezPathExt, Float64Ext};
@@ -88,11 +88,18 @@ impl<'a> Context<'a> {
         state: State<'a>,
         nesting_depth: u32,
     ) -> Self {
-        let ocg_state = {
+        let ocg_state = if xref.has_optional_content_groups() {
             let root_ref = xref.root_id();
-            xref.get::<Dict<'_>>(root_ref)
-                .map(|catalog| OcgState::from_catalog(&catalog))
-                .unwrap_or_default()
+            let inactive = cache.object_cache.get_or_insert_with(
+                crate::util::hash128(&("ocg_inactive", root_ref)),
+                || {
+                    xref.get::<Dict<'_>>(root_ref)
+                        .and_then(|catalog| OcgState::parse_inactive(&catalog))
+                },
+            );
+            OcgState::from_inactive(inactive)
+        } else {
+            OcgState::default()
         };
 
         Self {
@@ -155,6 +162,30 @@ impl<'a> Context<'a> {
             self.push_bbox(clip_rect);
             self.stack.push_clip(ClipType::Real);
             return;
+        }
+
+        if let Some(clip_rect) = closed_5_point_rect(&clip_path) {
+            let cur_bbox = self.bbox();
+
+            if clip_rect.min_x() <= cur_bbox.min_x() - 1.0
+                && clip_rect.min_y() <= cur_bbox.min_y() - 1.0
+                && clip_rect.max_x() >= cur_bbox.max_x() + 1.0
+                && clip_rect.max_y() >= cur_bbox.max_y() + 1.0
+            {
+                self.stack.push_clip(ClipType::Dummy);
+                return;
+            }
+
+            if clip_rect.x0.fract() == 0.0
+                && clip_rect.y0.fract() == 0.0
+                && clip_rect.x1.fract() == 0.0
+                && clip_rect.y1.fract() == 0.0
+            {
+                device.push_clip_rect(&clip_rect);
+                self.push_bbox(clip_rect);
+                self.stack.push_clip(ClipType::Real);
+                return;
+            }
         }
 
         let bbox = clip_path.bounding_box();
@@ -223,19 +254,13 @@ impl<'a> Context<'a> {
         } else {
             self.fill_paint()
         };
-        let data = PaintData {
-            alpha: paint.alpha,
-            color: paint.color.clone(),
-            color_space: paint.color_space.clone(),
-            pattern: paint.pattern.clone(),
-            transfer_function: self.compositing().transfer_function.clone(),
-        };
+        let transfer_function = &self.compositing().transfer_function;
 
-        if data.color_space.is_pattern() || data.pattern.is_some() {
-            if let Some(mut pattern) = data.pattern {
-                pattern.set_opacity(data.alpha);
+        if paint.color_space.is_pattern() || paint.pattern.is_some() {
+            if let Some(mut pattern) = paint.pattern.clone() {
+                pattern.set_opacity(paint.alpha);
 
-                if let Some(tf) = &data.transfer_function {
+                if let Some(tf) = transfer_function {
                     pattern.set_transfer_function(tf.clone());
                 }
 
@@ -246,9 +271,13 @@ impl<'a> Context<'a> {
                 Paint::Color(Color::new(ColorSpace::device_gray(), smallvec![0.0], 0.0))
             }
         } else {
-            let color = Color::new(data.color_space, data.color, data.alpha);
+            let color = Color::new(
+                paint.color_space.clone(),
+                smallvec::SmallVec::from_slice(&paint.color),
+                paint.alpha,
+            );
 
-            if let Some(tf) = &data.transfer_function {
+            if let Some(tf) = transfer_function {
                 Paint::Color(Color::from_rgba(tf.apply(&color.to_rgba())))
             } else {
                 Paint::Color(color)
@@ -340,8 +369,16 @@ impl<'a> Context<'a> {
         self.pre_concat_affine(convert_transform(transform));
     }
 
+    #[inline]
     pub(crate) fn pre_concat_affine(&mut self, transform: Affine) {
-        *self.ctm_mut() *= transform;
+        let [a, b, c, d, e, f] = transform.as_coeffs();
+        let ctm = self.ctm_mut();
+        if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+            let [ca, cb, cc, cd, ce, cf] = ctm.as_coeffs();
+            *ctm = Affine::new([ca, cb, cc, cd, ca * e + cc * f + ce, cb * e + cd * f + cf]);
+        } else {
+            *ctm *= transform;
+        }
     }
 
     pub(crate) fn get_color_space(
@@ -423,6 +460,29 @@ pub(crate) fn path_as_rect(path: &BezPath) -> Option<Rect> {
         }
         _ => return None,
     };
+
+    check_axis_aligned_rect(path, points)
+}
+
+fn closed_5_point_rect(path: &BezPath) -> Option<Rect> {
+    let points = match path.elements() {
+        [
+            PathEl::MoveTo(first),
+            PathEl::LineTo(second),
+            PathEl::LineTo(third),
+            PathEl::LineTo(fourth),
+            PathEl::LineTo(last),
+            PathEl::ClosePath,
+        ] if first.x.is_nearly_equal(last.x) && first.y.is_nearly_equal(last.y) => {
+            [*first, *second, *third, *fourth, *last]
+        }
+        _ => return None,
+    };
+
+    check_axis_aligned_rect(path, points)
+}
+
+fn check_axis_aligned_rect(path: &BezPath, points: [Point; 5]) -> Option<Rect> {
 
     let mut previous_axis = None;
     for edge in points.windows(2) {
