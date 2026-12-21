@@ -235,7 +235,7 @@ fn quads_round_trip_through_a_checked_file() {
     // A well-formed file still passes the stricter check.
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /ProcSet [/PDF] >> >>";
     let pdf = Pdf::new(build(&page_objects(page), None)).unwrap();
-    assert_eq!(hayro_edit::check(&pdf), Ok(()));
+    assert!(hayro_edit::check(&pdf).is_ok());
     let highlight = Annotation {
         quads: vec![[
             Point::new(20.0, 140.0),
@@ -246,7 +246,7 @@ fn quads_round_trip_through_a_checked_file() {
         ..Annotation::new(Kind::Highlight, [1.0, 1.0, 0.0])
     };
     let saved = Pdf::new(layer(vec![add(0, highlight)]).apply(&pdf, None).unwrap()).unwrap();
-    assert_eq!(hayro_edit::check(&saved), Ok(()));
+    assert!(hayro_edit::check(&saved).is_ok());
     let resources = saved.pages()[0].raw().get::<Dict<'_>>("Resources").unwrap();
     assert!(resources.contains_key("ProcSet"));
 }
@@ -407,4 +407,247 @@ fn only_an_appearance_the_renderer_draws_counts() {
         "<< {highlight} /AS /On /AP << /N << /Down 5 0 R >> >> >>"
     )));
     assert!(!page(&format!("<< {highlight} >>")));
+}
+
+/// The saved file when the layer saved, `None` when it was refused as
+/// damaged. Anything a layer saves must then pass `correct`.
+fn saved_or_refused(pdf: &Pdf, edits: Vec<Edit>) -> Option<Pdf> {
+    match layer(edits).apply(pdf, None) {
+        Ok(bytes) => Some(Pdf::new(bytes).unwrap()),
+        Err(Error::Damaged) => None,
+        Err(e) => panic!("unexpected {e:?}"),
+    }
+}
+
+fn annots_page(annots: &str, annot: &str) -> Vec<String> {
+    vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots {annots} >>"
+        ),
+        stream(CONTENT),
+        annot.into(),
+    ]
+}
+
+const OLD_NOTE: &str = "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (old) >>";
+
+#[test]
+fn annots_listing_the_page_itself_never_overwrites_the_page() {
+    let pdf = Pdf::new(build(&annots_page("[3 0 R 5 0 R]", OLD_NOTE), None)).unwrap();
+    let page = ObjectIdentifier::new(3, 0);
+    let correct = |saved: &Pdf| {
+        let dict = saved.xref().get::<Dict<'_>>(page).unwrap();
+        assert_eq!(
+            dict.get::<hayro_syntax::object::Name<'_>>("Type")
+                .unwrap()
+                .as_str(),
+            "Page"
+        );
+        assert!(dict.get::<Stream<'_>>("Contents").is_some());
+    };
+    let replace = Edit::Replace {
+        page: 0,
+        object: page,
+        annotation: note("over the page"),
+    };
+    if let Some(saved) = saved_or_refused(&pdf, vec![replace]) {
+        correct(&saved);
+    }
+    // Adding rewrites the page, which /Annots lists as an untouched entry.
+    if let Some(saved) = saved_or_refused(&pdf, vec![add(0, note("x"))]) {
+        correct(&saved);
+    }
+}
+
+#[test]
+fn a_nested_annots_entry_stays_nested() {
+    let pdf = Pdf::new(build(&annots_page("[[5 0 R]]", OLD_NOTE), None)).unwrap();
+    assert!(annotations(&pdf.pages()[0]).is_empty());
+    let saved = saved_or_refused(&pdf, vec![add(0, note("new"))]).expect("this saves");
+    let found = annotations(&saved.pages()[0]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].annotation.contents, "new");
+    let annots = saved.pages()[0]
+        .raw()
+        .get::<hayro_syntax::object::Array<'_>>("Annots")
+        .unwrap();
+    let first = annots.raw_iter().next().unwrap();
+    assert!(matches!(
+        first,
+        hayro_syntax::object::MaybeRef::NotRef(hayro_syntax::object::Object::Array(_))
+    ));
+}
+
+#[test]
+fn an_annotation_listed_twice_is_removed_everywhere() {
+    let pdf = Pdf::new(build(&annots_page("[5 0 R 5 0 R]", OLD_NOTE), None)).unwrap();
+    let object = ObjectIdentifier::new(5, 0);
+    assert_eq!(annotations(&pdf.pages()[0]).len(), 2);
+    if let Some(saved) = saved_or_refused(&pdf, vec![Edit::Remove { page: 0, object }]) {
+        assert!(annotations(&saved.pages()[0]).is_empty());
+    }
+    let replace = Edit::Replace {
+        page: 0,
+        object,
+        annotation: note("new"),
+    };
+    if let Some(saved) = saved_or_refused(&pdf, vec![replace]) {
+        let found = annotations(&saved.pages()[0]);
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|f| f.annotation.contents == "new"));
+    }
+}
+
+/// A PDF with a cross-reference stream whose generation field is four bytes
+/// wide, with the given (body, generation) objects numbered from 1.
+fn build_stream(objects: &[(String, u32)]) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut entries = vec![(0_u8, 0_u32, 0xffff_u32)];
+    for (i, (body, generation)) in objects.iter().enumerate() {
+        entries.push((1, out.len() as u32, *generation));
+        out.extend_from_slice(format!("{} {generation} obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let n = objects.len() + 1;
+    let xref_at = out.len();
+    entries.push((1, xref_at as u32, 0));
+    let mut data = Vec::new();
+    for (kind, at, generation) in entries {
+        data.push(kind);
+        data.extend_from_slice(&at.to_be_bytes());
+        data.extend_from_slice(&generation.to_be_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "{n} 0 obj\n<< /Type /XRef /Size {} /Root 1 0 R /W [1 4 4] /Length {} >>\nstream\n",
+            n + 1,
+            data.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&data);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
+    out
+}
+
+#[test]
+fn a_generation_past_the_update_field_is_never_lost() {
+    let objects = [
+        ("<< /Type /Catalog /Pages 2 0 R >>".to_string(), 0),
+        ("<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), 0),
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 70000 R] >>".into(),
+            0,
+        ),
+        (stream(CONTENT), 0),
+        (OLD_NOTE.into(), 70000),
+    ];
+    let pdf = Pdf::new(build_stream(&objects)).unwrap();
+    let object = ObjectIdentifier::new(5, 70000);
+    assert_eq!(annotations(&pdf.pages()[0])[0].object, object);
+    let replace = Edit::Replace {
+        page: 0,
+        object,
+        annotation: note("new"),
+    };
+    if let Some(saved) = saved_or_refused(&pdf, vec![replace]) {
+        let found = annotations(&saved.pages()[0]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].annotation.contents, "new");
+    }
+}
+
+#[test]
+fn a_dangling_reference_never_gets_a_target() {
+    // Page two's content is object 6, which the file never defines: new
+    // objects must not become it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>".into(),
+        stream(CONTENT),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let editable = hayro_edit::check(&pdf).unwrap();
+    let edits = layer(vec![add(0, note("x"))]);
+    let update = edits
+        .write(&pdf, &editable, pdf.data().as_ref().len(), None)
+        .unwrap();
+    let saved = Pdf::new([pdf.data().as_ref(), &update.bytes].concat()).unwrap();
+    assert_eq!(update.expected.verify(&pdf, &saved), Ok(()));
+    assert_eq!(annotations(&saved.pages()[0]).len(), 1);
+    assert!(saved.pages()[1].raw().get::<Dict<'_>>("Contents").is_none());
+    assert!(
+        saved
+            .xref()
+            .get::<Dict<'_>>(ObjectIdentifier::new(6, 0))
+            .is_none()
+    );
+}
+
+#[test]
+fn an_appearance_the_renderer_collapses_is_refused() {
+    // At x = 2^29 an f32 steps by 64, so a 20-point note's /BBox and /Rect
+    // read as zero wide where the renderer parses them.
+    let x = 536_870_912.0;
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{x} 0 {} 200] >>",
+            x + 200.0
+        ),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let mark = Annotation {
+        rect: Rect::new(x + 10.0, 10.0, x + 30.0, 30.0),
+        ..note("x")
+    };
+    assert_eq!(
+        layer(vec![add(0, mark)]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
+}
+
+#[test]
+fn a_reference_to_an_entry_that_leads_nowhere_is_refused() {
+    // The table lists objects 1–10, but note 5's entry misses it, and its
+    // appearance is object 11, which only the body has. Reading the note
+    // has hayro rebuild the table and find both, so a new object 11 would
+    // become its appearance.
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>".into(),
+        "<< >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /AP << /N 11 0 R >> >>".into(),
+    ];
+    objects.extend((6..=10).map(|_| "<< >>".to_string()));
+    objects.push(format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{CONTENT}\nendstream",
+        CONTENT.len()
+    ));
+    let mut bytes = build(&objects, Some(11));
+    // List only 1–10, with 5 at an offset that misses it.
+    let table = bytes.windows(6).position(|w| w == b"\nxref\n").unwrap() + 1;
+    let mut lines: Vec<String> = String::from_utf8_lossy(&bytes[table..])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines[1] = "0 11".into();
+    lines[2 + 5] = "0000000003 00000 n".into();
+    lines.remove(2 + 11);
+    bytes.truncate(table);
+    bytes.extend_from_slice(lines.join("\r\n").as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    let pdf = Pdf::new(bytes).unwrap();
+    assert_eq!(pdf.xref().locations().len(), 10);
+    assert!(!pdf.xref().is_repaired());
+    assert_eq!(hayro_edit::check(&pdf).err(), Some(Error::Damaged));
+    assert_eq!(
+        layer(vec![add(0, note("x"))]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
 }

@@ -285,7 +285,7 @@ fn update_after_junk_still_opens() {
 #[test]
 fn errors() {
     let pdf = Pdf::new(base(false, Annots::Direct)).unwrap();
-    assert_eq!(hayro_edit::check(&pdf), Ok(()));
+    assert!(hayro_edit::check(&pdf).is_ok());
     assert_eq!(Layer::default().update(&pdf, 0, None), Ok(Vec::new()));
     let out_of_range = Layer {
         edits: vec![Edit::Remove {
@@ -406,4 +406,20 @@ fn markup_without_quads_reads_one_from_its_rect() {
         found[0].annotation.quads,
         [[pt(20., 140.), pt(100., 140.), pt(20., 120.), pt(100., 120.)]]
     );
+}
+
+#[test]
+fn written_updates_verify_against_the_pdfs_the_caller_opened() {
+    let pdf = Pdf::new(base(true, Annots::Indirect)).unwrap();
+    let len = pdf.data().as_ref().len();
+    let editable = hayro_edit::check(&pdf).unwrap();
+    let update = add_all(0).write(&pdf, &editable, len, None).unwrap();
+    let saved = Pdf::new([pdf.data().as_ref(), &update.bytes].concat()).unwrap();
+    assert_eq!(update.expected.verify(&pdf, &saved), Ok(()));
+    // The base without the update doesn't read as the edits.
+    assert_eq!(update.expected.verify(&pdf, &pdf), Err(Error::Damaged));
+    // Nor does a file that doesn't start with the base.
+    let other = Pdf::new(base(true, Annots::Direct)).unwrap();
+    let wrong = Pdf::new([other.data().as_ref(), &update.bytes].concat()).unwrap();
+    assert_eq!(update.expected.verify(&pdf, &wrong), Err(Error::Damaged));
 }

@@ -67,7 +67,9 @@ impl Renderer<'_> {
     // TODO: Also hint stroked and clipping text, which can be off from hinted fills.
     // TODO: Don't hint text that is filled with a pattern.
     fn hint(&self, glyph_run: &GlyphRun<'_, '_>) -> bool {
-        self.global.hinting && glyph_run.writing_mode() == WritingMode::Horizontal
+        self.global.hinting
+            && glyph_run.writing_mode() == WritingMode::Horizontal
+            && !glyph_run.is_stroked_or_clipped()
     }
 
     fn fill_outline(
@@ -131,6 +133,7 @@ impl Renderer<'_> {
         &self,
         glyph_run: &GlyphRun<'_, '_>,
         transform: Affine,
+        hint: bool,
     ) -> Vec<BezPath> {
         let inverse = transform.inverse();
 
@@ -146,7 +149,7 @@ impl Renderer<'_> {
                     outline,
                     outline_key(outline),
                     transform * glyph.transform(),
-                    self.hint(glyph_run),
+                    hint,
                 );
                 Some(inverse * glyph_transform * path.as_ref().clone())
             })
@@ -212,13 +215,20 @@ impl Renderer<'_> {
         }
     }
 
-    fn fill_outline_run(&mut self, glyph_run: &GlyphRun<'_, '_>, props: &DrawProps<'_>) {
+    fn fill_outline_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, '_>,
+        props: &DrawProps<'_>,
+        allow_snap: bool,
+    ) {
+        let exact = !allow_snap || glyph_run.is_stroked_or_clipped();
+        let hint = !exact && self.hint(glyph_run);
         match &props.paint {
             Paint::Color(color) => {
                 let color = color.to_rgba().to_rgba8();
                 let color = AlphaColor::from_rgba8(color[0], color[1], color[2], color[3]);
-                let hint = self.hint(glyph_run);
-                let use_cache = self.global.glyph_caching
+                let use_cache = !exact
+                    && self.global.glyph_caching
                     && self.global.aliasing_threshold.is_none()
                     && glyph_run.writing_mode() == WritingMode::Horizontal;
                 let clip_path = self.begin_fill_run(props, Rect::ZERO);
@@ -292,7 +302,7 @@ impl Renderer<'_> {
                 self.finish_run(clip_path);
             }
             Paint::Pattern(_) => {
-                let outlines = self.transformed_fill_outlines(glyph_run, props.transform);
+                let outlines = self.transformed_fill_outlines(glyph_run, props.transform, hint);
                 let clip_path = self.begin_fill_run(props, Self::outline_bbox(&outlines));
                 for outline in &outlines {
                     self.ctx.fill_path(outline);
@@ -351,7 +361,7 @@ impl Renderer<'_> {
                     Self::stroke_glyph(self, glyph, props.clone(), transform, stroke);
                 }
                 DrawMode::FillAndStroke(_, stroke) => {
-                    Self::fill_glyph(self, glyph, props.clone(), transform, hint);
+                    Self::fill_glyph(self, glyph, props.clone(), transform, false);
                     Self::stroke_glyph(self, glyph, props.clone(), transform, stroke);
                 }
                 DrawMode::Invisible => {}
@@ -377,13 +387,109 @@ impl Renderer<'_> {
         }
 
         match draw_mode {
-            DrawMode::Fill(_) => self.fill_outline_run(glyph_run, &props),
+            DrawMode::Fill(_) => self.fill_outline_run(glyph_run, &props, true),
             DrawMode::Stroke(stroke) => self.stroke_outline_run(glyph_run, &props, stroke),
             DrawMode::FillAndStroke(_, stroke) => {
-                self.fill_outline_run(glyph_run, &props);
+                self.fill_outline_run(glyph_run, &props, false);
                 self.stroke_outline_run(glyph_run, &props, stroke);
             }
             DrawMode::Invisible => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PixmapSettings, RenderCache, RenderSettings, render};
+    use hayro_interpret::InterpreterSettings;
+    use hayro_interpret::hayro_syntax::Pdf;
+    use std::sync::Arc;
+    use vello_cpu::color::palette::css::WHITE;
+
+    fn single_page_pdf(content: &str) -> Pdf {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] /Resources << /Font << /F 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut raw = "%PDF-1.7\n".to_string();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", raw.len()));
+            raw.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        raw.push_str(&format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            raw.len()
+        ));
+        Pdf::new(Arc::new(raw.into_bytes())).unwrap()
+    }
+
+    #[test]
+    fn stroked_and_clipped_text_bypasses_glyph_cache_and_hinting() {
+        let pdf = single_page_pdf(
+            "0 g 1 0 0 RG 1.2 w BT /F 24 Tf 2 Tr 10 30.37 Td (Stroke!) Tj ET\n\
+             q 0 0 1 rg BT /F 24 Tf 4 Tr 10 65.41 Td (Clip!) Tj ET 0 50 200 50 re f Q\n",
+        );
+        let page = &pdf.pages()[0];
+        let pixmap_settings = PixmapSettings {
+            x_scale: 1.5,
+            y_scale: 1.5,
+            bg_color: WHITE,
+        };
+        let reference = render(
+            page,
+            &RenderCache::new(),
+            &InterpreterSettings::default(),
+            &RenderSettings {
+                hinting: false,
+                glyph_caching: false,
+                ..Default::default()
+            },
+            &pixmap_settings,
+        );
+        for hinting in [false, true] {
+            let cache = RenderCache::new();
+            let actual = render(
+                page,
+                &cache,
+                &InterpreterSettings::default(),
+                &RenderSettings {
+                    hinting,
+                    glyph_caching: true,
+                    ..Default::default()
+                },
+                &pixmap_settings,
+            );
+            assert!(
+                cache.glyph_cache.borrow().is_empty(),
+                "stroked/clipped glyphs must not enter the snapped bitmap cache"
+            );
+            assert_eq!(actual.data_as_u8_slice(), reference.data_as_u8_slice());
+        }
+    }
+
+    #[test]
+    fn plain_filled_text_still_uses_glyph_cache() {
+        let pdf = single_page_pdf("0 g BT /F 18 Tf 10 40.37 Td (Plain) Tj ET\n");
+        let cache = RenderCache::new();
+        let _ = render(
+            &pdf.pages()[0],
+            &cache,
+            &InterpreterSettings::default(),
+            &RenderSettings {
+                hinting: false,
+                glyph_caching: true,
+                ..Default::default()
+            },
+            &PixmapSettings::default(),
+        );
+        assert!(!cache.glyph_cache.borrow().is_empty());
     }
 }

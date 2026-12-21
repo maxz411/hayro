@@ -2,12 +2,16 @@
 //!
 //! Where the writer can't account for the whole of what it rewrites, such as
 //! a dictionary with stray tokens or a page written inline in `/Kids`, it
-//! refuses with [`Error::Damaged`] rather than write a wrong file.
+//! refuses with [`Error::Damaged`] early. Those refusals only give a better
+//! answer sooner: the guarantee is [`Expected::verify`], which compares the saved
+//! with hayro and refuses any update that doesn't read back as the base with
+//! the layer's edits.
 
 use crate::appearance::{self, Appearance};
 use crate::syntax::{array_items, date, decode_text, dict_entries, num, string, text_bytes};
 use crate::tail::{self, Tail};
-use crate::{Annotation, Edit, Error, Kind, Layer, flags};
+use crate::verify::{Expected, Item};
+use crate::{Annotation, Edit, Error, Kind, Layer, Update, flags};
 use core::cell::Cell;
 use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::Page;
@@ -66,7 +70,7 @@ fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<Vec<ObjectIdentifier>, Error> {
         {
             Some(b"Pages") => {
                 let kids = node.get::<Array<'_>>("Kids").ok_or(Error::Damaged)?;
-                let kids = array_items(kids.data()).ok_or(Error::Damaged)?;
+                let kids = array_items(kids.data(), false).ok_or(Error::Damaged)?;
                 for kid in kids.into_iter().rev() {
                     stack.push(reference(kid)?);
                 }
@@ -92,13 +96,14 @@ fn intact(pdf: &Pdf, tail: &Tail) -> Result<(), Error> {
 struct PageAnnots<'a> {
     /// The page's own object.
     id: ObjectIdentifier,
-    /// Each entry as written, with its object if it is a reference.
-    items: Vec<(Vec<u8>, Option<ObjectIdentifier>)>,
+    /// Each entry as written, with its object if it is a reference, and what
+    /// it should read back as.
+    items: Vec<(Vec<u8>, Option<ObjectIdentifier>, Item)>,
     /// The array the entries come from, to copy direct ones.
     array: Option<Array<'a>>,
 }
 
-struct Update {
+struct Writer {
     /// How new strings and streams are encrypted, for an encrypted base.
     crypt: Option<Encryption>,
     /// Set when there was no random source for an AES initialization vector.
@@ -108,27 +113,26 @@ struct Update {
     objects: BTreeMap<ObjectIdentifier, Vec<u8>>,
 }
 
-pub(crate) fn update(
+pub(crate) fn write(
     layer: &Layer,
     pdf: &Pdf,
+    first_free: u32,
     offset: usize,
     modified: Option<i64>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Update, Error> {
     let tail = tail::read(pdf)?;
     intact(pdf, &tail)?;
-    // New objects go above every object the file indexes, whatever /Size says.
-    let indexed = match pdf.xref().highest_object_number() {
-        Some(n) => n.checked_add(1).ok_or(Error::Damaged)?,
-        None => 0,
-    };
-    let mut u = Update {
+    let mut u = Writer {
         crypt: pdf.encryption(),
         no_random: Cell::new(false),
         modified,
-        next: indexed.max(tail.size),
+        // New objects go above every object the file defines or mentions,
+        // whatever /Size says.
+        next: first_free.max(tail.size),
         objects: BTreeMap::new(),
     };
     let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
+    let mut expected = Expected::default();
     let changes_existing = layer
         .edits
         .iter()
@@ -160,7 +164,7 @@ pub(crate) fn update(
             annots
                 .items
                 .iter()
-                .position(|(_, id)| *id == Some(object))
+                .position(|(_, id, _)| *id == Some(object))
                 .ok_or(Error::NotOnPage {
                     page: index,
                     object,
@@ -170,7 +174,11 @@ pub(crate) fn update(
         match edit {
             Edit::Add { annotation, .. } => {
                 let id = u.alloc()?;
-                annots.items.push((reference(id), Some(id)));
+                annots
+                    .items
+                    .push((reference(id), Some(id), Item::Written(id)));
+                expected.written.insert(id, annotation.clone());
+                expected.edits.insert(id, i);
                 let popup = match annotation.kind {
                     Kind::Text => Some(u.alloc()?),
                     _ => None,
@@ -178,7 +186,11 @@ pub(crate) fn update(
                 u.annotation(id, annotation, page_id, popup, None)?;
                 if let Some(popup) = popup {
                     u.popup(popup, id, page_id, annotation);
-                    annots.items.push((reference(popup), Some(popup)));
+                    let item = Item::Popup {
+                        id: popup,
+                        parent: id,
+                    };
+                    annots.items.push((reference(popup), Some(popup), item));
                 }
             }
             Edit::Replace {
@@ -197,18 +209,26 @@ pub(crate) fn update(
                         object: *object,
                     })?;
                 u.annotation(*object, annotation, page_id, None, Some(&original))?;
+                for item in annots.items.iter_mut().filter(|i| i.1 == Some(*object)) {
+                    item.2 = Item::Written(*object);
+                }
+                expected.written.insert(*object, annotation.clone());
+                expected.edits.insert(*object, i);
             }
             Edit::Remove { object, .. } => {
-                let at = position(*object)?;
-                annots.items.remove(at);
+                position(*object)?;
                 let popup = pdf
                     .xref()
                     .get::<Dict<'_>>(*object)
                     .and_then(|d| d.get_ref("Popup"))
                     .map(ObjectIdentifier::from);
-                if popup.is_some() {
-                    annots.items.retain(|(_, id)| *id != popup);
-                }
+                let removed = expected.removed.entry(index).or_default();
+                removed.insert(*object);
+                removed.extend(popup);
+                // Every entry: a page can list an annotation twice.
+                annots
+                    .items
+                    .retain(|(_, id, _)| *id != Some(*object) && (popup.is_none() || *id != popup));
             }
         }
     }
@@ -219,6 +239,8 @@ pub(crate) fn update(
             .get(*index)
             .ok_or(Error::PageOutOfRange(*index))?;
         u.annots(page, annots)?;
+        let items = annots.items.iter().map(|(_, _, item)| item.clone());
+        expected.pages.insert(*index, items.collect());
     }
     // Resolving what the edit uses can make hayro repair the file; then the
     // offsets the update chains onto aren't the file's own.
@@ -226,30 +248,30 @@ pub(crate) fn update(
         return Err(Error::Damaged);
     }
 
-    u.finish(&tail, offset)
+    Ok(Update {
+        bytes: u.finish(&tail, offset)?,
+        expected,
+    })
 }
 
-/// Whether every page can take edits: the trailer and cross-references are
-/// the file's own, and each page is an object of its own whose dictionary and
-/// `/Annots` the writer can copy whole.
-pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
-    let tail = tail::read(pdf)?;
-    intact(pdf, &tail)?;
-    let u = Update {
-        crypt: None,
-        no_random: Cell::new(false),
-        modified: None,
-        next: 0,
-        objects: BTreeMap::new(),
+/// Whether an edit to any page saves: a dry run of a layer that adds a
+/// mark to every page, through the same writer and postcondition as a save.
+pub(crate) fn check(pdf: &Pdf, editable: &crate::Editable) -> Result<(), Error> {
+    let mark = Annotation {
+        ink: vec![vec![kurbo::Point::ZERO]],
+        ..Annotation::new(Kind::Ink, [0.0; 3])
     };
-    for page in pdf.pages().iter() {
-        let annots = PageAnnots::read(pdf, page)?;
-        u.entries(&mut Vec::new(), annots.id, page.raw(), |_| true)?;
-    }
-    if pdf.xref().is_repaired() {
-        return Err(Error::Damaged);
-    }
-    Ok(())
+    let layer = Layer {
+        edits: (0..pdf.pages().len())
+            .map(|page| Edit::Add {
+                page,
+                annotation: mark.clone(),
+            })
+            .collect(),
+    };
+    layer
+        .update_with(pdf, editable, pdf.data().as_ref().len(), None)
+        .map(|_| ())
 }
 
 /// Whether one of `later` replaces or removes `object` again.
@@ -271,14 +293,15 @@ impl<'a> PageAnnots<'a> {
         }
         let array = raw.get::<Array<'a>>("Annots");
         let items = match &array {
-            Some(a) => array_items(a.data())
+            Some(a) => array_items(a.data(), false)
                 .ok_or(Error::Damaged)?
                 .into_iter()
-                .map(|raw| {
+                .enumerate()
+                .map(|(i, raw)| {
                     let id = Reader::new(raw)
                         .read_without_context::<ObjRef>()
                         .map(ObjectIdentifier::from);
-                    (raw.to_vec(), id)
+                    (raw.to_vec(), id, Item::Kept(i))
                 })
                 .collect(),
             None => Vec::new(),
@@ -287,7 +310,7 @@ impl<'a> PageAnnots<'a> {
     }
 }
 
-impl Update {
+impl Writer {
     fn alloc(&mut self) -> Result<ObjectIdentifier, Error> {
         let id = ObjectIdentifier::new(self.next, 0);
         self.next = self.next.checked_add(1).ok_or(Error::Damaged)?;
@@ -330,7 +353,7 @@ impl Update {
                 out
             }
             Some(MaybeRef::NotRef(Object::Array(a))) => {
-                let raws = array_items(raw).ok_or(Error::Damaged)?;
+                let raws = array_items(raw, true).ok_or(Error::Damaged)?;
                 let values: Vec<_> = a.raw_iter().collect();
                 if raws.len() != values.len() {
                     return Err(Error::Damaged);
@@ -502,13 +525,13 @@ impl Update {
         // A direct entry is found in the base by its bytes.
         let direct: Vec<_> = match &annots.array {
             Some(a) => {
-                let raws = array_items(a.data()).ok_or(Error::Damaged)?;
+                let raws = array_items(a.data(), false).ok_or(Error::Damaged)?;
                 raws.into_iter().zip(a.raw_iter()).collect()
             }
             None => Vec::new(),
         };
         let mut array = b"[".to_vec();
-        for (i, (bytes, id)) in annots.items.iter().enumerate() {
+        for (i, (bytes, id, _)) in annots.items.iter().enumerate() {
             if i > 0 {
                 array.push(b' ');
             }

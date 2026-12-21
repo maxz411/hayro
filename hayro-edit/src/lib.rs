@@ -35,9 +35,11 @@ std::fs::write("out.pdf", layer.apply(&pdf, None).unwrap()).unwrap();
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod numbers;
 mod read;
 mod syntax;
 mod tail;
+mod verify;
 mod write;
 
 use hayro_syntax::Pdf;
@@ -45,6 +47,7 @@ use hayro_syntax::object::ObjectIdentifier;
 use kurbo::{Point, Rect};
 
 pub use read::{annotations, shared};
+pub use verify::Expected;
 
 /// The annotation types this crate reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,15 +210,55 @@ pub enum Edit {
     },
 }
 
-/// Whether `pdf` can take a layer: an update needs its trailer and
-/// cross-references, so a file `hayro` had to repair can't.
+/// Whether `pdf` can take a layer: whether an edit to any page saves. This
+/// is a dry run of a layer adding a mark to every page, through the same
+/// writer and the same postcondition as [`Layer::update`], so it gives the
+/// verdict a save would. A file `hayro` had to repair never can.
+///
+/// What it returns carries what every later [`Layer::write`] to this file
+/// needs, so a write doesn't read the whole file again.
 ///
 /// An encrypted file takes a layer like any other, encrypted the way its
 /// `/Encrypt` prescribes. Whether its permissions allow annotating
 /// ([`Encryption::permissions`](hayro_syntax::Encryption::permissions)) is
 /// for the caller to honour.
-pub fn check(pdf: &Pdf) -> Result<(), Error> {
-    write::check(pdf)
+pub fn check(pdf: &Pdf) -> Result<Editable, Error> {
+    let editable = Editable::new(pdf)?;
+    write::check(pdf, &editable)?;
+    Ok(editable)
+}
+
+/// What writing to one file needs to know about all of it, from [`check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Editable {
+    /// The first object number no object in the file defines or mentions.
+    first_free: u32,
+    /// The file it describes, by where its bytes are and how many there are.
+    base: (usize, usize),
+}
+
+impl Editable {
+    fn new(pdf: &Pdf) -> Result<Self, Error> {
+        Ok(Self {
+            first_free: numbers::first_free(pdf)?,
+            base: Self::identify(pdf),
+        })
+    }
+
+    fn identify(pdf: &Pdf) -> (usize, usize) {
+        let data = pdf.data().as_ref();
+        (data.as_ptr() as usize, data.len())
+    }
+
+    /// The first free object number of `pdf`: this one's when it describes
+    /// `pdf`'s bytes, else read again.
+    fn first_free(&self, pdf: &Pdf) -> Result<u32, Error> {
+        if self.base == Self::identify(pdf) {
+            Ok(self.first_free)
+        } else {
+            numbers::first_free(pdf)
+        }
+    }
 }
 
 /// A list of annotation edits over a PDF that is never modified.
@@ -225,13 +268,48 @@ pub struct Layer {
     pub edits: Vec<Edit>,
 }
 
+/// An incremental update and what reading it after its base must give.
+#[derive(Clone, Debug)]
+pub struct Update {
+    /// The bytes that go after the base.
+    pub bytes: Vec<u8>,
+    /// What `base ++ bytes` must read as, for [`Expected::verify`].
+    pub expected: Expected,
+}
+
 impl Layer {
-    /// The incremental update that applies this layer to `base`.
+    /// The incremental update that applies this layer to `base`, not yet
+    /// verified: open `base ++ update.bytes` and check it with
+    /// [`Expected::verify`] before trusting it.
     ///
     /// The update is generated to start at absolute byte `offset` of the
     /// saved file, which must be at least the length of `base`; bytes between
-    /// the two are left to the caller. `modified` (Unix seconds) becomes the
-    /// `/M` date of every annotation written. An empty layer gives no bytes.
+    /// the two are left to the caller. `editable` is what [`check`] returned
+    /// for `base`. `modified` (Unix seconds) becomes the `/M` date of every
+    /// annotation written. An empty layer gives no bytes.
+    pub fn write(
+        &self,
+        base: &Pdf,
+        editable: &Editable,
+        offset: usize,
+        modified: Option<i64>,
+    ) -> Result<Update, Error> {
+        if self.edits.is_empty() {
+            return Ok(Update {
+                bytes: Vec::new(),
+                expected: Expected::default(),
+            });
+        }
+        if offset < base.data().as_ref().len() {
+            return Err(Error::OffsetInsideBase);
+        }
+        write::write(self, base, editable.first_free(base)?, offset, modified)
+    }
+
+    /// [`Layer::write`], verified: the update is returned only after `hayro`
+    /// reads `base ++ update` back as [`Expected::verify`] requires. This
+    /// copies the base to read it; a caller that holds the base and its
+    /// updates in one buffer should write and verify itself.
     pub fn update(
         &self,
         base: &Pdf,
@@ -241,18 +319,48 @@ impl Layer {
         if self.edits.is_empty() {
             return Ok(Vec::new());
         }
-        if offset < base.data().as_ref().len() {
-            return Err(Error::OffsetInsideBase);
-        }
-        write::update(self, base, offset, modified)
+        self.update_with(base, &Editable::new(base)?, offset, modified)
     }
 
-    /// `base`'s bytes followed by [`Layer::update`].
+    pub(crate) fn update_with(
+        &self,
+        base: &Pdf,
+        editable: &Editable,
+        offset: usize,
+        modified: Option<i64>,
+    ) -> Result<Vec<u8>, Error> {
+        let update = self.write(base, editable, offset, modified)?;
+        if update.bytes.is_empty() {
+            return Ok(update.bytes);
+        }
+        let mut saved = Vec::with_capacity(offset + update.bytes.len());
+        saved.extend_from_slice(base.data().as_ref());
+        saved.resize(offset, b' ');
+        saved.extend_from_slice(&update.bytes);
+        update.expected.verify(base, &verify::open(base, saved)?)?;
+        Ok(update.bytes)
+    }
+
+    /// `base`'s bytes followed by this layer's update, verified as
+    /// [`Layer::update`] is.
     pub fn apply(&self, base: &Pdf, modified: Option<i64>) -> Result<Vec<u8>, Error> {
-        let mut out = base.data().as_ref().to_vec();
-        let update = self.update(base, out.len(), modified)?;
-        out.extend_from_slice(&update);
-        Ok(out)
+        let base_bytes = base.data().as_ref();
+        if self.edits.is_empty() {
+            return Ok(base_bytes.to_vec());
+        }
+        let update = self.write(base, &Editable::new(base)?, base_bytes.len(), modified)?;
+        let mut out = Vec::with_capacity(base_bytes.len() + update.bytes.len());
+        out.extend_from_slice(base_bytes);
+        out.extend_from_slice(&update.bytes);
+        if update.bytes.is_empty() {
+            return Ok(out);
+        }
+        let out = std::sync::Arc::new(out);
+        update
+            .expected
+            .verify(base, &verify::open(base, out.clone())?)?;
+        // The reread file is gone, so the buffer is ours again.
+        Ok(std::sync::Arc::try_unwrap(out).unwrap_or_else(|out| out.to_vec()))
     }
 }
 
@@ -261,7 +369,8 @@ impl Layer {
 pub enum Error {
     /// The trailer names an encryption `hayro` didn't open the file with.
     Encrypted,
-    /// The file has no usable trailer; `hayro` only opened it by repair.
+    /// The file has no usable trailer, `hayro` only opened it by repair, or
+    /// the update wouldn't read back as the base with the layer's edits.
     Damaged,
     /// The page index is out of range.
     PageOutOfRange(usize),
