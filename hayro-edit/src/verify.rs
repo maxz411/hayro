@@ -1,6 +1,9 @@
 //! The postcondition of every save: hayro reads `base ++ update` as the base
 //! with exactly the edits the layer asked for, or the update is refused.
 //!
+//! It is a comparison of two PDFs the caller has already opened, so a caller
+//! that keeps the base and its updates in one buffer never copies the base.
+//!
 //! Both sides are hayro's own reading, so a file the writer misunderstands
 //! can't be saved wrongly: whatever the writer did, the reread file has to
 //! agree with the base everywhere the layer didn't ask for a change.
@@ -26,9 +29,10 @@ pub(crate) enum Item {
     },
 }
 
-/// What the layer asked for.
-#[derive(Default)]
-pub(crate) struct Expected {
+/// What reading `base ++ update` must give, recorded when a layer is
+/// written: check it with [`Expected::verify`].
+#[derive(Clone, Debug, Default)]
+pub struct Expected {
     /// Each edited page's annotation list.
     pub(crate) pages: BTreeMap<usize, Vec<Item>>,
     /// Each edited page's removed annotations and pop-ups.
@@ -37,28 +41,39 @@ pub(crate) struct Expected {
     pub(crate) written: BTreeMap<ObjectIdentifier, Annotation>,
 }
 
-pub(crate) fn verify(
-    base: &Pdf,
-    update: &[u8],
-    offset: usize,
-    expected: &Expected,
-) -> Result<(), Error> {
-    let base_len = base.data().as_ref().len();
-    let mut bytes = Vec::with_capacity(offset + update.len());
-    bytes.extend_from_slice(base.data().as_ref());
-    bytes.resize(offset, b' ');
-    bytes.extend_from_slice(update);
-    let saved = match base.encryption() {
+impl Expected {
+    /// Whether `saved`, the base followed by the update this was recorded
+    /// with, reads as `base` with exactly the layer's edits: the same trailer
+    /// and pages, every page unchanged but for `/Annots`, each edited page's
+    /// annotations as asked with appearances the renderer draws, and no other
+    /// object of the base resolving into the update. Both are as `hayro`
+    /// reads them. Otherwise [`Error::Damaged`].
+    ///
+    /// `saved` must hold `base`'s bytes first. When it shares their memory,
+    /// as it does over one buffer that holds the base and appends updates,
+    /// nothing is copied or compared byte for byte.
+    pub fn verify(&self, base: &Pdf, saved: &Pdf) -> Result<(), Error> {
+        let (old, new) = (base.data().as_ref(), saved.data().as_ref());
+        let prefix = new.get(..old.len()).ok_or(Error::Damaged)?;
+        if prefix.as_ptr() != old.as_ptr() && prefix != old {
+            return Err(Error::Damaged);
+        }
+        let ok = check(base, saved, old.len(), self);
+        // A lookup the comparison made can send hayro to repair the file.
+        if !ok || saved.xref().is_repaired() {
+            return Err(Error::Damaged);
+        }
+        Ok(())
+    }
+}
+
+/// Open `bytes`, the base followed by an update, the way the base was opened.
+pub(crate) fn open(base: &Pdf, bytes: impl Into<hayro_syntax::PdfData>) -> Result<Pdf, Error> {
+    match base.encryption() {
         Some(e) => Pdf::new_with_encryption(bytes, &e),
         None => Pdf::new(bytes),
     }
-    .map_err(|_| Error::Damaged)?;
-    let ok = check(base, &saved, base_len, expected);
-    // A lookup the comparison made can send hayro to repair the file.
-    if !ok || saved.xref().is_repaired() {
-        return Err(Error::Damaged);
-    }
-    Ok(())
+    .map_err(|_| Error::Damaged)
 }
 
 fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool {

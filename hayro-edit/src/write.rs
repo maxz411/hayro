@@ -3,15 +3,15 @@
 //! Where the writer can't account for the whole of what it rewrites, such as
 //! a dictionary with stray tokens or a page written inline in `/Kids`, it
 //! refuses with [`Error::Damaged`] early. Those refusals only give a better
-//! answer sooner: the guarantee is [`verify`], which rereads the saved file
+//! answer sooner: the guarantee is [`Expected::verify`], which compares the saved
 //! with hayro and refuses any update that doesn't read back as the base with
 //! the layer's edits.
 
 use crate::appearance::{self, Appearance};
 use crate::syntax::{array_items, date, decode_text, dict_entries, num, string, text_bytes};
 use crate::tail::{self, Tail};
-use crate::verify::{self, Expected, Item};
-use crate::{Annotation, Edit, Error, Kind, Layer, flags};
+use crate::verify::{Expected, Item};
+use crate::{Annotation, Edit, Error, Kind, Layer, Update, flags};
 use core::cell::Cell;
 use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::Page;
@@ -103,7 +103,7 @@ struct PageAnnots<'a> {
     array: Option<Array<'a>>,
 }
 
-struct Update {
+struct Writer {
     /// How new strings and streams are encrypted, for an encrypted base.
     crypt: Option<Encryption>,
     /// Set when there was no random source for an AES initialization vector.
@@ -113,12 +113,12 @@ struct Update {
     objects: BTreeMap<ObjectIdentifier, Vec<u8>>,
 }
 
-pub(crate) fn update(
+pub(crate) fn write(
     layer: &Layer,
     pdf: &Pdf,
     offset: usize,
     modified: Option<i64>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Update, Error> {
     let tail = tail::read(pdf)?;
     intact(pdf, &tail)?;
     // New objects go above every object the file indexes, whatever /Size says.
@@ -126,7 +126,7 @@ pub(crate) fn update(
         Some(n) => n.checked_add(1).ok_or(Error::Damaged)?,
         None => 0,
     };
-    let mut u = Update {
+    let mut u = Writer {
         crypt: pdf.encryption(),
         no_random: Cell::new(false),
         modified,
@@ -248,9 +248,10 @@ pub(crate) fn update(
         return Err(Error::Damaged);
     }
 
-    let update = u.finish(&tail, offset)?;
-    verify::verify(pdf, &update, offset, &expected)?;
-    Ok(update)
+    Ok(Update {
+        bytes: u.finish(&tail, offset)?,
+        expected,
+    })
 }
 
 /// Whether an edit to any page saves: a dry run of a layer that adds a
@@ -268,7 +269,9 @@ pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
             })
             .collect(),
     };
-    update(&layer, pdf, pdf.data().as_ref().len(), None).map(|_| ())
+    layer
+        .update(pdf, pdf.data().as_ref().len(), None)
+        .map(|_| ())
 }
 
 /// Whether one of `later` replaces or removes `object` again.
@@ -307,7 +310,7 @@ impl<'a> PageAnnots<'a> {
     }
 }
 
-impl Update {
+impl Writer {
     fn alloc(&mut self) -> Result<ObjectIdentifier, Error> {
         let id = ObjectIdentifier::new(self.next, 0);
         self.next = self.next.checked_add(1).ok_or(Error::Damaged)?;

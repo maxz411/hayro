@@ -46,6 +46,7 @@ use hayro_syntax::object::ObjectIdentifier;
 use kurbo::{Point, Rect};
 
 pub use read::{annotations, shared};
+pub use verify::Expected;
 
 /// The annotation types this crate reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -228,41 +229,76 @@ pub struct Layer {
     pub edits: Vec<Edit>,
 }
 
+/// An incremental update and what reading it after its base must give.
+#[derive(Clone, Debug)]
+pub struct Update {
+    /// The bytes that go after the base.
+    pub bytes: Vec<u8>,
+    /// What `base ++ bytes` must read as, for [`Expected::verify`].
+    pub expected: Expected,
+}
+
 impl Layer {
-    /// The incremental update that applies this layer to `base`.
+    /// The incremental update that applies this layer to `base`, not yet
+    /// verified: open `base ++ update.bytes` and check it with
+    /// [`Expected::verify`] before trusting it.
     ///
     /// The update is generated to start at absolute byte `offset` of the
     /// saved file, which must be at least the length of `base`; bytes between
     /// the two are left to the caller. `modified` (Unix seconds) becomes the
     /// `/M` date of every annotation written. An empty layer gives no bytes.
-    ///
-    /// The update is returned only after `hayro` reads `base ++ update` back
-    /// as the base with exactly this layer's edits: the same trailer and
-    /// pages, every page unchanged but for `/Annots`, each edited page's
-    /// annotations as asked with appearances the renderer draws, and no other
-    /// object of the base resolving into the update. Otherwise it is
-    /// [`Error::Damaged`].
+    pub fn write(&self, base: &Pdf, offset: usize, modified: Option<i64>) -> Result<Update, Error> {
+        if self.edits.is_empty() {
+            return Ok(Update {
+                bytes: Vec::new(),
+                expected: Expected::default(),
+            });
+        }
+        if offset < base.data().as_ref().len() {
+            return Err(Error::OffsetInsideBase);
+        }
+        write::write(self, base, offset, modified)
+    }
+
+    /// [`Layer::write`], verified: the update is returned only after `hayro`
+    /// reads `base ++ update` back as [`Expected::verify`] requires. This
+    /// copies the base to read it; a caller that holds the base and its
+    /// updates in one buffer should write and verify itself.
     pub fn update(
         &self,
         base: &Pdf,
         offset: usize,
         modified: Option<i64>,
     ) -> Result<Vec<u8>, Error> {
-        if self.edits.is_empty() {
-            return Ok(Vec::new());
+        let update = self.write(base, offset, modified)?;
+        if update.bytes.is_empty() {
+            return Ok(update.bytes);
         }
-        if offset < base.data().as_ref().len() {
-            return Err(Error::OffsetInsideBase);
-        }
-        write::update(self, base, offset, modified)
+        let mut saved = Vec::with_capacity(offset + update.bytes.len());
+        saved.extend_from_slice(base.data().as_ref());
+        saved.resize(offset, b' ');
+        saved.extend_from_slice(&update.bytes);
+        update.expected.verify(base, &verify::open(base, saved)?)?;
+        Ok(update.bytes)
     }
 
-    /// `base`'s bytes followed by [`Layer::update`].
+    /// `base`'s bytes followed by this layer's update, verified as
+    /// [`Layer::update`] is.
     pub fn apply(&self, base: &Pdf, modified: Option<i64>) -> Result<Vec<u8>, Error> {
-        let mut out = base.data().as_ref().to_vec();
-        let update = self.update(base, out.len(), modified)?;
-        out.extend_from_slice(&update);
-        Ok(out)
+        let base_bytes = base.data().as_ref();
+        let update = self.write(base, base_bytes.len(), modified)?;
+        let mut out = Vec::with_capacity(base_bytes.len() + update.bytes.len());
+        out.extend_from_slice(base_bytes);
+        out.extend_from_slice(&update.bytes);
+        if update.bytes.is_empty() {
+            return Ok(out);
+        }
+        let out = std::sync::Arc::new(out);
+        update
+            .expected
+            .verify(base, &verify::open(base, out.clone())?)?;
+        // The reread file is gone, so the buffer is ours again.
+        Ok(std::sync::Arc::try_unwrap(out).unwrap_or_else(|out| out.to_vec()))
     }
 }
 
