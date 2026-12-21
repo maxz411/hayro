@@ -19,6 +19,7 @@ use smallvec::SmallVec;
 struct FiltersAndParams<'a> {
     filters: SmallVec<[Filter; 2]>,
     params: SmallVec<[Dict<'a>; 2]>,
+    unsupported: bool,
 }
 
 /// A stream of arbitrary data.
@@ -59,21 +60,25 @@ impl<'a> Stream<'a> {
     fn filters_and_params(&self) -> FiltersAndParams<'a> {
         let mut collected_filters = SmallVec::new();
         let mut collected_params = SmallVec::new();
+        let mut unsupported = false;
 
-        if let Some(filter) = self
+        if let Some(name) = self
             .dict
             .get::<Name<'_>>(F)
             .or_else(|| self.dict.get::<Name<'_>>(FILTER))
-            .and_then(Filter::from_name)
         {
-            let params = self
-                .dict
-                .get::<Dict<'_>>(DP)
-                .or_else(|| self.dict.get::<Dict<'_>>(DECODE_PARMS))
-                .unwrap_or_default();
+            if let Some(filter) = Filter::from_name(name) {
+                let params = self
+                    .dict
+                    .get::<Dict<'_>>(DP)
+                    .or_else(|| self.dict.get::<Dict<'_>>(DECODE_PARMS))
+                    .unwrap_or_default();
 
-            collected_filters.push(filter);
-            collected_params.push(params);
+                collected_filters.push(filter);
+                collected_params.push(params);
+            } else {
+                unsupported = true;
+            }
         } else if let Some(filters) = self
             .dict
             .get::<Array<'_>>(F)
@@ -96,6 +101,8 @@ impl<'a> Stream<'a> {
                 if let Some(filter) = filter {
                     collected_filters.push(filter);
                     collected_params.push(params);
+                } else {
+                    unsupported = true;
                 }
             }
         }
@@ -103,6 +110,7 @@ impl<'a> Stream<'a> {
         FiltersAndParams {
             filters: collected_filters,
             params: collected_params,
+            unsupported,
         }
     }
 
@@ -188,6 +196,10 @@ impl<'a> Stream<'a> {
         let data = self.raw_data();
         let filters_and_params = self.filters_and_params();
 
+        if filters_and_params.unsupported {
+            return Err(DecodeFailure::StreamDecode);
+        }
+
         let mut current: Option<FilterResult<'a>> = None;
 
         for (i, (filter, params)) in filters_and_params
@@ -215,7 +227,9 @@ impl<'a> Stream<'a> {
     }
 
     fn crypt_filter(&self) -> Option<Name<'a>> {
-        let FiltersAndParams { filters, params } = self.filters_and_params();
+        let FiltersAndParams {
+            filters, params, ..
+        } = self.filters_and_params();
 
         (filters.first() == Some(&Filter::Crypt)).then(|| {
             params
