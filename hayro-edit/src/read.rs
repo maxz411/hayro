@@ -2,9 +2,11 @@
 
 use crate::syntax::decode_text;
 use crate::{Annotation, Found, Kind, flags};
-use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
+use hayro_syntax::Pdf;
+use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Page;
 use kurbo::{Point, Rect, Vec2};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The page's highlight, underline, strike-out, ink and text annotations.
 ///
@@ -28,6 +30,52 @@ pub fn annotations(page: &Page<'_>) -> Vec<Found> {
             })
         })
         .collect()
+}
+
+/// The annotations more than one page lists. Editing one would change it
+/// on each page, so the writer refuses to.
+pub fn shared(pdf: &Pdf) -> BTreeSet<ObjectIdentifier> {
+    let mut pages = BTreeMap::<ObjectIdentifier, usize>::new();
+    for page in pdf.pages().iter() {
+        let listed: BTreeSet<ObjectIdentifier> = page
+            .raw()
+            .get::<Array<'_>>("Annots")
+            .map(|a| {
+                a.raw_iter()
+                    .filter_map(|item| match item {
+                        MaybeRef::Ref(r) => Some(r.into()),
+                        MaybeRef::NotRef(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in listed {
+            *pages.entry(id).or_default() += 1;
+        }
+    }
+    pages
+        .into_iter()
+        .filter_map(|(id, n)| (n > 1).then_some(id))
+        .collect()
+}
+
+/// Whether the renderer draws the annotation's normal appearance, by its
+/// rule: `/AP /N` is a stream, or a dictionary of states with the one `/AS`
+/// names or `/Off`, which decodes and has a `/BBox`, and there is a `/Rect`.
+fn painted(dict: &Dict<'_>) -> bool {
+    let stream = match dict
+        .get::<Dict<'_>>("AP")
+        .and_then(|ap| ap.get::<Object<'_>>("N"))
+    {
+        Some(Object::Stream(stream)) => Some(stream),
+        Some(Object::Dict(states)) => dict
+            .get::<Name<'_>>("AS")
+            .and_then(|state| states.get::<Stream<'_>>(state.as_ref()))
+            .or_else(|| states.get::<Stream<'_>>("Off")),
+        _ => None,
+    };
+    stream.is_some_and(|s| s.decoded().is_ok() && s.dict().get::<[f32; 4]>("BBox").is_some())
+        && dict.get::<[f64; 4]>("Rect").is_some()
 }
 
 pub(crate) fn read(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
@@ -96,9 +144,7 @@ pub(crate) fn read(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
         dict.get::<hayro_syntax::object::String<'_>>(key)
             .map(|s| decode_text(s.as_bytes()))
     };
-    let has_appearance = dict
-        .get::<Dict<'_>>("AP")
-        .is_some_and(|ap| ap.get::<Object<'_>>("N").is_some());
+    let has_appearance = painted(dict);
 
     let annotation = Annotation {
         kind,

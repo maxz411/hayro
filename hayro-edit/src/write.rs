@@ -5,7 +5,7 @@
 //! refuses with [`Error::Damaged`] rather than write a wrong file.
 
 use crate::appearance::{self, Appearance};
-use crate::syntax::{array_items, date, dict_entries, num, string, text_bytes};
+use crate::syntax::{array_items, date, decode_text, dict_entries, num, string, text_bytes};
 use crate::tail::{self, Tail};
 use crate::{Annotation, Edit, Error, Kind, Layer, flags};
 use core::cell::Cell;
@@ -13,8 +13,8 @@ use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifi
 use hayro_syntax::page::Page;
 use hayro_syntax::reader::{Reader, ReaderExt};
 use hayro_syntax::{Encryption, Pdf};
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 /// Keys of an annotation dictionary the model and the writer cover. A replaced
@@ -35,6 +35,58 @@ const MODELLED: &[&[u8]] = &[
     b"BS",
     b"Contents",
 ];
+
+/// The page objects an intact walk of the page tree from the catalog
+/// reaches, in order, or `Damaged` where the tree isn't intact: hayro then
+/// finds pages by itself, and an update could write to a page the catalog
+/// can't reach.
+fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<Vec<ObjectIdentifier>, Error> {
+    let reference = |raw: &[u8]| {
+        Reader::new(raw)
+            .read_without_context::<ObjRef>()
+            .map(ObjectIdentifier::from)
+            .ok_or(Error::Damaged)
+    };
+    let catalog = pdf
+        .xref()
+        .get::<Dict<'_>>(reference(&tail.root)?)
+        .ok_or(Error::Damaged)?;
+    let root = catalog.get_ref("Pages").ok_or(Error::Damaged)?.into();
+    let mut pages = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            return Err(Error::Damaged);
+        }
+        let node = pdf.xref().get::<Dict<'_>>(id).ok_or(Error::Damaged)?;
+        match node
+            .get::<hayro_syntax::object::Name<'_>>("Type")
+            .as_deref()
+        {
+            Some(b"Pages") => {
+                let kids = node.get::<Array<'_>>("Kids").ok_or(Error::Damaged)?;
+                let kids = array_items(kids.data()).ok_or(Error::Damaged)?;
+                for kid in kids.into_iter().rev() {
+                    stack.push(reference(kid)?);
+                }
+            }
+            Some(b"Page") => pages.push(id),
+            _ => return Err(Error::Damaged),
+        }
+    }
+    Ok(pages)
+}
+
+/// Whether hayro reads the same pages an intact page tree holds.
+fn intact(pdf: &Pdf, tail: &Tail) -> Result<(), Error> {
+    let walked = page_tree(pdf, tail)?;
+    let read: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
+    if read.len() != walked.len() || read.iter().zip(&walked).any(|(r, w)| *r != Some(*w)) {
+        return Err(Error::Damaged);
+    }
+    Ok(())
+}
 
 /// A page's `/Annots` while the layer is applied.
 struct PageAnnots<'a> {
@@ -63,6 +115,7 @@ pub(crate) fn update(
     modified: Option<i64>,
 ) -> Result<Vec<u8>, Error> {
     let tail = tail::read(pdf)?;
+    intact(pdf, &tail)?;
     // New objects go above every object the file indexes, whatever /Size says.
     let indexed = match pdf.xref().highest_object_number() {
         Some(n) => n.checked_add(1).ok_or(Error::Damaged)?,
@@ -76,6 +129,14 @@ pub(crate) fn update(
         objects: BTreeMap::new(),
     };
     let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
+    let changes_existing = layer
+        .edits
+        .iter()
+        .any(|e| matches!(e, Edit::Replace { .. } | Edit::Remove { .. }));
+    let shared = match changes_existing {
+        true => crate::shared(pdf),
+        false => BTreeSet::new(),
+    };
 
     for (i, edit) in layer.edits.iter().enumerate() {
         let index = match edit {
@@ -90,6 +151,12 @@ pub(crate) fn update(
         };
         let page_id = annots.id;
         let position = |object: ObjectIdentifier| {
+            if shared.contains(&object) {
+                return Err(Error::Shared {
+                    page: index,
+                    object,
+                });
+            }
             annots
                 .items
                 .iter()
@@ -153,6 +220,11 @@ pub(crate) fn update(
             .ok_or(Error::PageOutOfRange(*index))?;
         u.annots(page, annots)?;
     }
+    // Resolving what the edit uses can make hayro repair the file; then the
+    // offsets the update chains onto aren't the file's own.
+    if pdf.xref().is_repaired() {
+        return Err(Error::Damaged);
+    }
 
     u.finish(&tail, offset)
 }
@@ -161,7 +233,8 @@ pub(crate) fn update(
 /// the file's own, and each page is an object of its own whose dictionary and
 /// `/Annots` the writer can copy whole.
 pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
-    tail::read(pdf)?;
+    let tail = tail::read(pdf)?;
+    intact(pdf, &tail)?;
     let u = Update {
         crypt: None,
         no_random: Cell::new(false),
@@ -172,6 +245,9 @@ pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
     for page in pdf.pages().iter() {
         let annots = PageAnnots::read(pdf, page)?;
         u.entries(&mut Vec::new(), annots.id, page.raw(), |_| true)?;
+    }
+    if pdf.xref().is_repaired() {
+        return Err(Error::Damaged);
     }
     Ok(())
 }
@@ -308,7 +384,16 @@ impl Update {
 
         let mut d = b"<<\n".to_vec();
         if let Some(original) = original {
-            self.entries(&mut d, id, original, |key| !MODELLED.contains(&key))?;
+            // Rich text shows instead of /Contents, so it goes when the text
+            // changes.
+            let text = original
+                .get::<hayro_syntax::object::String<'_>>("Contents")
+                .map(|s| decode_text(s.as_bytes()))
+                .unwrap_or_default();
+            let rich = text == a.contents;
+            self.entries(&mut d, id, original, |key| {
+                !MODELLED.contains(&key) && (rich || key != b"RC")
+            })?;
         }
         let r = appearance::rect(a);
         let [cr, cg, cb] = a.color.map(|v| num(f64::from(v.clamp(0.0, 1.0))));

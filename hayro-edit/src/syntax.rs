@@ -15,7 +15,8 @@ pub(crate) struct RawEntry<'a> {
 
 /// The entries of a dictionary's raw bytes (`<< ... >>`), in file order, or
 /// `None` when something in it isn't a key followed by a value, so the
-/// entries wouldn't account for the whole dictionary.
+/// entries wouldn't account for the whole dictionary, or a key repeats, as
+/// readers disagree on which of the two counts.
 pub(crate) fn dict_entries(data: &[u8]) -> Option<Vec<RawEntry<'_>>> {
     let mut r = Reader::new(data);
     let mut out = Vec::new();
@@ -31,6 +32,9 @@ pub(crate) fn dict_entries(data: &[u8]) -> Option<Vec<RawEntry<'_>>> {
         let value = r.skip::<MaybeRef<Object<'_>>>(false)?;
         let key =
             Name::new(&raw_key[1..]).map_or_else(|| raw_key[1..].to_vec(), |n| n.as_ref().to_vec());
+        if out.iter().any(|e: &RawEntry<'_>| e.key == key) {
+            return None;
+        }
         out.push(RawEntry {
             key,
             raw_key,

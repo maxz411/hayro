@@ -32,6 +32,11 @@ fn build(objects: &[String], size: Option<u64>) -> Vec<u8> {
     out
 }
 
+fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    [&bytes[..at], to, &bytes[at + from.len()..]].concat()
+}
+
 fn stream(content: &str) -> String {
     format!(
         "<< /Length {} >>\nstream\n{content}\nendstream",
@@ -244,4 +249,162 @@ fn quads_round_trip_through_a_checked_file() {
     assert_eq!(hayro_edit::check(&saved), Ok(()));
     let resources = saved.pages()[0].raw().get::<Dict<'_>>("Resources").unwrap();
     assert!(resources.contains_key("ProcSet"));
+}
+
+#[test]
+fn an_annotation_two_pages_list_is_never_changed() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (both) >>".into(),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let object = ObjectIdentifier::new(5, 0);
+    assert!(hayro_edit::shared(&pdf).contains(&object));
+    let shared = Err(Error::Shared { page: 0, object });
+    let replace = Edit::Replace {
+        page: 0,
+        object,
+        annotation: note("one page"),
+    };
+    assert_eq!(layer(vec![replace]).apply(&pdf, None), shared);
+    assert_eq!(
+        layer(vec![Edit::Remove { page: 0, object }]).apply(&pdf, None),
+        shared
+    );
+}
+
+#[test]
+fn a_trailer_with_a_repeated_key_is_refused() {
+    // Readers disagree on which /Root counts.
+    let mut objects =
+        page_objects("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>");
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    let bytes = replace(
+        &build(&objects, None),
+        b"/Root 1 0 R",
+        b"/Root 1 0 R /Root 5 0 R",
+    );
+    let pdf = Pdf::new(bytes).unwrap();
+    assert!(!pdf.xref().is_repaired());
+    assert_eq!(hayro_edit::check(&pdf), Err(Error::Damaged));
+    assert_eq!(
+        layer(vec![add(0, note("x"))]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
+}
+
+#[test]
+fn pages_hayro_found_without_the_page_tree_are_refused() {
+    // /Pages has no /Kids: hayro finds the page by scanning for it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Count 1 >>".into(),
+        "<< /Type /Page /MediaBox [0 0 200 200] /Contents 4 0 R >>".into(),
+        stream(CONTENT),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    assert_eq!(pdf.pages().len(), 1);
+    assert!(!pdf.xref().is_repaired());
+    assert_eq!(hayro_edit::check(&pdf), Err(Error::Damaged));
+    assert_eq!(
+        layer(vec![add(0, note("x"))]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
+}
+
+#[test]
+fn a_repair_the_edit_itself_triggers_is_refused() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots 4 0 R >>".into(),
+        "[5 0 R]".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (old) >>".into(),
+    ];
+    let bytes = build(&objects, None);
+    // Point the cross-reference entry of the /Annots array a byte off.
+    let xref = bytes.windows(6).position(|w| w == b"\nxref\n").unwrap() + 1;
+    let line = xref
+        + bytes[xref..]
+            .split(|&b| b == b'\n')
+            .take(6)
+            .map(|l| l.len() + 1)
+            .sum::<usize>();
+    let at: usize = std::str::from_utf8(&bytes[line..line + 10])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut bytes = bytes;
+    bytes[line..line + 10].copy_from_slice(format!("{:010}", at + 1).as_bytes());
+    let check = Pdf::new(bytes.clone()).unwrap();
+    assert!(!check.xref().is_repaired());
+    assert_eq!(hayro_edit::check(&check), Err(Error::Damaged));
+    let pdf = Pdf::new(bytes).unwrap();
+    assert!(!pdf.xref().is_repaired());
+    assert_eq!(
+        layer(vec![add(0, note("x"))]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
+}
+
+#[test]
+fn new_text_drops_the_old_rich_text() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (old) /RC (<p>old</p>) >>"
+            .into(),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let object = ObjectIdentifier::new(4, 0);
+    let saved = |annotation: Annotation| {
+        let edits = layer(vec![Edit::Replace {
+            page: 0,
+            object,
+            annotation,
+        }]);
+        let saved = Pdf::new(edits.apply(&pdf, None).unwrap()).unwrap();
+        saved
+            .xref()
+            .get::<Dict<'_>>(object)
+            .unwrap()
+            .contains_key("RC")
+    };
+    assert!(!saved(note("new")));
+    // Moving it keeps its text, rich text included.
+    let moved = Annotation {
+        rect: Rect::new(40.0, 40.0, 60.0, 60.0),
+        ..note("old")
+    };
+    assert!(saved(moved));
+}
+
+#[test]
+fn only_an_appearance_the_renderer_draws_counts() {
+    let page = |annot: &str| {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into(),
+            annot.into(),
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 80 20] /Length 0 >>\nstream\n\nendstream"
+                .into(),
+        ];
+        let pdf = Pdf::new(build(&objects, None)).unwrap();
+        annotations(&pdf.pages()[0])[0].has_appearance
+    };
+    let highlight = "/Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /QuadPoints [20 140 100 140 20 120 100 120]";
+    assert!(page(&format!("<< {highlight} /AP << /N 5 0 R >> >>")));
+    assert!(page(&format!(
+        "<< {highlight} /AS /On /AP << /N << /On 5 0 R >> >> >>"
+    )));
+    // States without the one /AS names, or /Off, draw nothing.
+    assert!(!page(&format!(
+        "<< {highlight} /AS /On /AP << /N << /Down 5 0 R >> >> >>"
+    )));
+    assert!(!page(&format!("<< {highlight} >>")));
 }

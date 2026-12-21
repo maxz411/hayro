@@ -44,7 +44,7 @@ use hayro_syntax::Pdf;
 use hayro_syntax::object::ObjectIdentifier;
 use kurbo::{Point, Rect};
 
-pub use read::annotations;
+pub use read::{annotations, shared};
 
 /// The annotation types this crate reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,7 +174,8 @@ pub struct Found {
     pub object: ObjectIdentifier,
     /// What it holds.
     pub annotation: Annotation,
-    /// Whether it carries a normal appearance (`/AP /N`).
+    /// Whether the renderer draws its normal appearance: `/AP /N` resolves
+    /// to a form with a `/BBox`, and it has a `/Rect`.
     pub has_appearance: bool,
 }
 
@@ -275,6 +276,14 @@ pub enum Error {
     OffsetInsideBase,
     /// There was no random source for the initialization vectors AES needs.
     NoRandom,
+    /// More than one page lists the annotation, so changing it would change
+    /// it on each of them.
+    Shared {
+        /// Page index.
+        page: usize,
+        /// The object.
+        object: ObjectIdentifier,
+    },
 }
 
 impl core::fmt::Display for Error {
@@ -290,6 +299,11 @@ impl core::fmt::Display for Error {
             ),
             Self::OffsetInsideBase => write!(f, "the update offset lies inside the base file"),
             Self::NoRandom => write!(f, "no random source for the encryption"),
+            Self::Shared { page, object } => write!(
+                f,
+                "object {} {} on page {page} is listed by more than one page",
+                object.obj_number, object.gen_number
+            ),
         }
     }
 }
