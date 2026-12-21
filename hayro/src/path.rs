@@ -73,7 +73,7 @@ impl Renderer<'_> {
         stroke_props: &StrokeProps,
         is_text: bool,
     ) {
-        let (line_width, min_factor, cap, join, has_dashes) =
+        let (line_width, _, cap, join, has_dashes) =
             self.effective_stroke_params(&props.transform, stroke_props, is_text);
         let width = line_width as f64;
         let miter = (stroke_props.miter_limit as f64).max(SQRT_2);
@@ -86,7 +86,7 @@ impl Renderer<'_> {
             let half = 0.5 * width;
             if d.x == 0.0 || d.y == 0.0 {
                 let len = if d.x == 0.0 { d.y.abs() } else { d.x.abs() };
-                if cap == Cap::Butt && (len == 0.0 || len * min_factor as f64 <= 1e-3) {
+                if len == 0.0 && cap == Cap::Butt {
                     return;
                 }
                 if len > 0.0 && len.is_finite() {

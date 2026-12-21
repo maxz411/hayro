@@ -64,6 +64,9 @@ impl HuffTable {
             if idx + count > vals.len() {
                 return None;
             }
+            if (code as usize) + count > (1_usize << len) {
+                return None;
+            }
             if count > 0 {
                 self.val_offset[len] = idx as i32 - code;
                 for _ in 0..count {
@@ -1153,5 +1156,31 @@ fn write_mcu_pixels(
             }
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HuffTable;
+
+    #[test]
+    fn oversubscribed_huffman_table_rejected() {
+        let mut table = HuffTable::default();
+        // Length-1 codes only have 2 slots (`0` and `1`); 3 symbols oversubscribe `fast`.
+        let mut bits = [0_u8; 16];
+        bits[0] = 3;
+        assert!(table.build(&bits, &[0, 1, 2]).is_none());
+
+        // 1 code of length 1 + 3 codes of length 2 overflows the 4-slot code space.
+        let mut bits2 = [0_u8; 16];
+        bits2[0] = 1;
+        bits2[1] = 3;
+        assert!(table.build(&bits2, &[0, 1, 2, 3]).is_none());
+
+        // Oversubscription at length 10 (edge of `FAST_BITS`) also fails cleanly.
+        let mut bits10 = [0_u8; 16];
+        bits10[0] = 2;
+        bits10[9] = 1;
+        assert!(table.build(&bits10, &[0, 1, 2]).is_none());
     }
 }

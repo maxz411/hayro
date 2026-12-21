@@ -69,7 +69,6 @@ impl ICCProfile {
         } else {
             None
         };
-        let mut is_srgb = is_srgb;
         let transform_in_place_u8 = if src_layout == Layout::Rgb {
             src_profile
                 .create_in_place_transform_8bit(
@@ -81,13 +80,6 @@ impl ICCProfile {
         } else {
             None
         };
-        if !is_srgb
-            && src_layout == Layout::Rgb
-            && src_profile.color_space == DataColorSpace::Rgb
-            && let Some(exec) = &transform_in_place_u8
-        {
-            is_srgb = is_identity_rgb_transform(exec.as_ref());
-        }
         let is_identity_luma = transform_in_place_luma_u8
             .as_ref()
             .is_some_and(|exec| is_identity_luma_transform(exec.as_ref()));
@@ -227,37 +219,10 @@ impl ToLuma for ICCProfile {
     }
 }
 
-fn is_identity_rgb_transform(exec: &(dyn InPlaceTransformExecutor<u8> + Send + Sync)) -> bool {
-    const STEPS: [u8; 5] = [0, 64, 128, 192, 255];
-    let mut probe = [0_u8; 125 * 3];
-    let mut idx = 0;
-    for &r in &STEPS {
-        for &g in &STEPS {
-            for &b in &STEPS {
-                probe[idx] = r;
-                probe[idx + 1] = g;
-                probe[idx + 2] = b;
-                idx += 3;
-            }
-        }
-    }
-    let expected = probe;
-    if exec.transform(&mut probe).is_err() {
-        return false;
-    }
-    probe
-        .iter()
-        .zip(expected.iter())
-        .all(|(&a, &b)| a.abs_diff(b) <= 1)
-}
-
 fn is_identity_luma_transform(exec: &(dyn InPlaceTransformExecutor<u8> + Send + Sync)) -> bool {
     let mut probe: [u8; 256] = core::array::from_fn(|i| i as u8);
     if exec.transform(&mut probe).is_err() {
         return false;
     }
-    probe
-        .iter()
-        .enumerate()
-        .all(|(i, &v)| v.abs_diff(i as u8) <= 1)
+    probe.iter().enumerate().all(|(i, &v)| v == i as u8)
 }

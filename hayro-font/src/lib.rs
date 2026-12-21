@@ -40,6 +40,7 @@ use std::cell::{OnceCell, RefCell};
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod cid;
@@ -756,7 +757,7 @@ pub(crate) fn unicode_from_name(name: &str) -> Option<char> {
         .flatten()
 }
 
-type PredefinedCMapCache = RwLock<FxHashMap<(usize, usize), Option<Arc<CMap>>>>;
+type PredefinedCMapCache = RwLock<FxHashMap<(usize, usize), Arc<CMap>>>;
 static PREDEFINED_CMAP_CACHE: OnceLock<PredefinedCMapCache> = OnceLock::new();
 
 pub(crate) fn cached_predefined_cmap(
@@ -769,16 +770,26 @@ pub(crate) fn cached_predefined_cmap(
     if let Ok(map) = cache.read()
         && let Some(cmap) = map.get(&key)
     {
-        return cmap.clone();
+        return Some(Arc::clone(cmap));
     }
 
+    let used_resolver = Arc::new(AtomicBool::new(false));
+    let used_flag = Arc::clone(&used_resolver);
     let resolver = cmap_resolver.clone();
-    let parsed = CMap::parse(data, move |n| (resolver)(n)).map(Arc::new);
+    let parsed = CMap::parse(data, move |n| {
+        used_flag.store(true, Ordering::Relaxed);
+        (resolver)(n)
+    })
+    .map(Arc::new);
 
-    if let Ok(mut map) = cache.write()
-        && map.len() < 256 {
-            map.insert(key, parsed.clone());
-        }
+    // Cache only self-contained CMaps whose parse did not depend on `cmap_resolver`.
+    if let Some(ref cmap) = parsed
+        && !used_resolver.load(Ordering::Relaxed)
+        && let Ok(mut map) = cache.write()
+        && map.len() < 256
+    {
+        map.insert(key, Arc::clone(cmap));
+    }
 
     parsed
 }
@@ -943,6 +954,28 @@ mod tests {
         );
         assert_eq!(map("foo"), None);
         assert_eq!(map(".notdef"), None);
+    }
+
+    #[test]
+    fn cached_predefined_cmap_does_not_cache_usecmap_results() {
+        use super::{CMapResolverFn, cached_predefined_cmap};
+        use std::sync::Arc;
+
+        static CHILD: &[u8] = b"/Parent usecmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n";
+        static PARENT_A: &[u8] =
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<01> <0041>\nendbfchar\n";
+        static PARENT_B: &[u8] =
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<01> <0042>\nendbfchar\n";
+
+        let none_resolver: CMapResolverFn = Arc::new(|_| None);
+        let res_a: CMapResolverFn = Arc::new(|_| Some(PARENT_A));
+        let res_b: CMapResolverFn = Arc::new(|_| Some(PARENT_B));
+
+        assert!(cached_predefined_cmap(CHILD, &none_resolver).is_none());
+        let cmap_a = cached_predefined_cmap(CHILD, &res_a).expect("parent A should resolve");
+        let cmap_b = cached_predefined_cmap(CHILD, &res_b).expect("parent B should resolve");
+        assert_eq!(cmap_a.lookup_bf_string(1), Some(BfString::Char('A')));
+        assert_eq!(cmap_b.lookup_bf_string(1), Some(BfString::Char('B')));
     }
 
     #[test]

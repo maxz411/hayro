@@ -16,6 +16,7 @@ pub(crate) struct ImageXObject<'a> {
     width: u32,
     height: u32,
     pub(crate) color_space: Option<ColorSpace>,
+    resolved_cs_key: Option<u128>,
     pub(crate) cache: Cache,
     pub(crate) interpolate: bool,
     pub(crate) kind: ImageKind,
@@ -40,7 +41,7 @@ impl ImageKind {
 impl<'a> ImageXObject<'a> {
     pub(crate) fn new(
         stream: &Stream<'a>,
-        resolve_cs: impl FnOnce(&Name<'_>) -> Option<ColorSpace>,
+        resolve_cs: impl FnOnce(&Name<'_>) -> Option<(ColorSpace, u128)>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         transfer_function: Option<ActiveTransferFunction>,
@@ -65,7 +66,7 @@ impl<'a> ImageXObject<'a> {
 
     fn new_inner(
         stream: &Stream<'a>,
-        resolve_cs: impl FnOnce(&Name<'_>) -> Option<ColorSpace>,
+        resolve_cs: impl FnOnce(&Name<'_>) -> Option<(ColorSpace, u128)>,
         warning_sink: &WarningSinkFn,
         cache: &Cache,
         mut kind: ImageKind,
@@ -82,22 +83,24 @@ impl<'a> ImageXObject<'a> {
             kind = ImageKind::StencilMask;
         }
 
-        let image_cs = if kind.is_mask() {
-            Some(ColorSpace::device_gray())
+        let (image_cs, resolved_cs_key) = if kind.is_mask() {
+            (Some(ColorSpace::device_gray()), None)
         } else {
             let cs_obj = dict
                 .get::<Object<'_>>(CS)
                 .or_else(|| dict.get::<Object<'_>>(COLORSPACE));
 
-            cs_obj
-                .clone()
-                .and_then(|c| ColorSpace::new(c, cache))
-                // Against the spec, some producers name color spaces in image XObjects (#1311).
-                .or_else(|| {
-                    cs_obj
-                        .and_then(|c| c.into_name())
-                        .and_then(|n| resolve_cs(&n))
-                })
+            match cs_obj.clone().and_then(|c| ColorSpace::new(c, cache)) {
+                Some(cs) => (Some(cs), None),
+                None => match cs_obj
+                    .and_then(|c| c.into_name())
+                    .and_then(|n| resolve_cs(&n))
+                {
+                    // Against the spec, some producers name color spaces in image XObjects (#1311).
+                    Some((cs, key)) => (Some(cs), Some(key)),
+                    None => (None, None),
+                },
+            }
         };
 
         let interpolate = dict
@@ -117,6 +120,7 @@ impl<'a> ImageXObject<'a> {
             cache: cache.clone(),
             height,
             color_space: image_cs,
+            resolved_cs_key,
             warning_sink: warning_sink.clone(),
             transfer_function,
             interpolate,
@@ -269,6 +273,9 @@ impl<'a> ImageXObject<'a> {
 
 impl CacheKey for ImageXObject<'_> {
     fn cache_key(&self) -> u128 {
-        self.stream.cache_key()
+        match self.resolved_cs_key {
+            Some(cs_key) => crate::util::hash128(&(self.stream.cache_key(), cs_key)),
+            None => self.stream.cache_key(),
+        }
     }
 }

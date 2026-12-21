@@ -51,6 +51,7 @@ impl<'a> InterpreterCache<'a> {
 pub struct Context<'a> {
     stack: StateStack<'a>,
     path: BezPath,
+    path_is_exact_zero_len: bool,
     sub_path_start: Point,
     last_point: Point,
     clip: Option<FillRule>,
@@ -115,6 +116,7 @@ impl<'a> Context<'a> {
             clip: None,
             bbox: vec![bbox],
             path: BezPath::new(),
+            path_is_exact_zero_len: false,
             interpreter_cache: cache.clone(),
             ocg_state,
             nesting_depth,
@@ -386,17 +388,37 @@ impl<'a> Context<'a> {
         }
     }
 
+    pub(crate) fn path_is_exact_zero_len(&self) -> bool {
+        self.path_is_exact_zero_len
+    }
+
+    pub(crate) fn set_path_is_exact_zero_len(&mut self, value: bool) {
+        self.path_is_exact_zero_len = value;
+    }
+
     pub(crate) fn get_color_space(
         &mut self,
         resources: &Resources<'_>,
         name: &Name<'_>,
     ) -> Option<ColorSpace> {
+        self.get_color_space_with_key(resources, name)
+            .map(|(cs, _)| cs)
+    }
+
+    pub(crate) fn get_color_space_with_key(
+        &mut self,
+        resources: &Resources<'_>,
+        name: &Name<'_>,
+    ) -> Option<(ColorSpace, u128)> {
         let cs_object = resources.get_color_space(name)?;
-        self.interpreter_cache
+        let key = cs_object.cache_key();
+        let cs = self
+            .interpreter_cache
             .object_cache
-            .get_or_insert_with(cs_object.cache_key(), || {
+            .get_or_insert_with(key, || {
                 ColorSpace::new(cs_object.clone(), &self.interpreter_cache.object_cache)
-            })
+            })?;
+        Some((cs, key))
     }
 
     pub(crate) fn num_states(&self) -> usize {

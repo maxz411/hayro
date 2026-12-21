@@ -246,51 +246,56 @@ impl<'a> Page<'a> {
 
     /// Return the decoded content stream of the page.
     pub fn page_stream(&self) -> Option<&[u8]> {
+        if let Some(cached) = self.page_streams.get() {
+            return cached.as_deref();
+        }
+
         let convert_single = |s: Stream<'_>| {
             let data = s.decoded_data().ok()?;
             Some(data.into_owned())
         };
 
-        self.page_streams
-            .get_or_init(|| {
-                if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
-                    convert_single(stream)
-                } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
-                    let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
+        // Decode outside `OnceLock` so rayon workers running parallel stream
+        // decompression cannot deadlock on re-entrant access to this page.
+        let decoded = if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
+            convert_single(stream)
+        } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
+            let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
 
-                    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                    let decoded_streams: Vec<Vec<u8>> = if stream_objs.len() >= 2
-                        && stream_objs.iter().map(|s| s.raw_data().len()).sum::<usize>() >= 65_536
-                    {
-                        use rayon::prelude::*;
-                        stream_objs
-                            .par_iter()
-                            .filter_map(|s| s.decoded_data().ok().map(alloc::borrow::Cow::into_owned))
-                            .collect()
-                    } else {
-                        stream_objs.into_iter().filter_map(convert_single).collect()
-                    };
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            let decoded_streams: Vec<Vec<u8>> = if stream_objs.len() >= 2
+                && stream_objs.iter().map(|s| s.raw_data().len()).sum::<usize>() >= 65_536
+            {
+                use rayon::prelude::*;
+                stream_objs
+                    .par_iter()
+                    .filter_map(|s| s.decoded_data().ok().map(alloc::borrow::Cow::into_owned))
+                    .collect()
+            } else {
+                stream_objs.into_iter().filter_map(convert_single).collect()
+            };
 
-                    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-                    let decoded_streams: Vec<Vec<u8>> =
-                        stream_objs.into_iter().filter_map(convert_single).collect();
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            let decoded_streams: Vec<Vec<u8>> =
+                stream_objs.into_iter().filter_map(convert_single).collect();
 
-                    let total_len: usize = decoded_streams.iter().map(|s| s.len() + 1).sum();
-                    let mut collected = Vec::with_capacity(total_len);
+            let total_len: usize = decoded_streams.iter().map(|s| s.len() + 1).sum();
+            let mut collected = Vec::with_capacity(total_len);
 
-                    for stream in decoded_streams {
-                        collected.extend_from_slice(&stream);
-                        // Streams must have at least one whitespace in-between.
-                        collected.push(b' ');
-                    }
+            for stream in decoded_streams {
+                collected.extend_from_slice(&stream);
+                // Streams must have at least one whitespace in-between.
+                collected.push(b' ');
+            }
 
-                    Some(collected)
-                } else {
-                    None
-                }
-                .map(Vec::into_boxed_slice)
-            })
-            .as_deref()
+            Some(collected)
+        } else {
+            None
+        }
+        .map(Vec::into_boxed_slice);
+
+        let _ = self.page_streams.set(decoded);
+        self.page_streams.get().and_then(Option::as_deref)
     }
 
     /// Get the resources of the page.

@@ -35,6 +35,11 @@ pub(crate) fn decode_image_cropped(
                 .or_else(|| dict.get::<Stream<'_>>(MASK))
             && let Some(mask_obj) = ImageXObject::new_mask(&s_mask, &obj.warning_sink, &obj.cache)
         {
+            let has_matte = dict
+                .get::<Stream<'_>>(SMASK)
+                .and_then(|s| s.dict().get::<hayro_syntax::object::Array<'_>>(MATTE))
+                .is_some();
+            let mask_target = if has_matte { None } else { target_dimension };
             type MainDecodeResult<'b> = (ImageData, DecodeContext<'b>, Option<(u32, u32)>);
             let (main_res, mask_res) = rayon::join(
                 || -> Option<MainDecodeResult<'_>> {
@@ -42,7 +47,7 @@ pub(crate) fn decode_image_cropped(
                     let image = decoder.decode_image()?;
                     Some((image, decoder.ctx, decoder.applied_crop_origin))
                 },
-                || decode_mask(&mask_obj, target_dimension).map(|decoded| decoded.luma),
+                || decode_mask(&mask_obj, mask_target).map(|decoded| decoded.luma),
             );
             let (mut image, ctx, applied_crop_origin) = main_res?;
             if let Some(alpha) = mask_res {
@@ -328,7 +333,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         self.ctx.color_space.convert_values(&matte, &mut matte_rgb);
 
         let mask_obj = ImageXObject::new_mask(&s_mask, &self.obj.warning_sink, &self.obj.cache)?;
-        let alpha = decode_mask(&mask_obj, self.target_dimension)?.luma;
+        // Match `decode_context`: decode at full resolution when `/Matte` applies so
+        // unpremultiplication sees identical dimensions.
+        let alpha = decode_mask(&mask_obj, None)?.luma;
 
         Some((alpha, matte_rgb))
     }

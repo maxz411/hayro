@@ -58,12 +58,13 @@ impl<T> U8Lookup<T> {
         &self,
         init: impl FnOnce(&[u8; 256]) -> Option<Box<[T; 256]>>,
     ) -> Option<&[T; 256]> {
-        self.0
-            .get_or_init(|| {
-                let input: [u8; 256] = core::array::from_fn(|index| index as u8);
-                init(&input)
-            })
-            .as_deref()
+        if let Some(cached) = self.0.get() {
+            return cached.as_deref();
+        }
+        let input: [u8; 256] = core::array::from_fn(|index| index as u8);
+        let built = init(&input);
+        let _ = self.0.set(built);
+        self.0.get().and_then(Option::as_deref)
     }
 }
 

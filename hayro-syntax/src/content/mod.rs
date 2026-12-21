@@ -202,7 +202,7 @@ fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Ope
 
                 r.offset = pos;
                 let operator = Operator(name);
-                if op_bytes == b"BI" {
+                if operator.as_ref() == b"BI" {
                     read_inline_image(r, stack)?;
                 }
 
@@ -1011,4 +1011,24 @@ mod macros {
     pub(crate) use op3;
     pub(crate) use op4;
     pub(crate) use op6;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TypedIter, UntypedIter};
+    use crate::content::ops::TypedInstruction;
+
+    #[test]
+    fn escaped_bi_inline_image_parsed_as_inline_image() {
+        let stream = b"B#49 /W 1 /H 1 /BPC 8 /CS /G ID \x7f EI 0 0 m";
+        let mut untyped = UntypedIter::new(stream);
+        let first = untyped.next().expect("expected inline image op");
+        assert_eq!(first.operator.as_ref(), b"BI");
+        assert_eq!(first.operands.len(), 1);
+
+        let mut typed = TypedIter::new(stream);
+        assert!(matches!(typed.next(), Some(TypedInstruction::InlineImage(_))));
+        assert!(matches!(typed.next(), Some(TypedInstruction::MoveTo(_))));
+        assert!(typed.next().is_none());
+    }
 }

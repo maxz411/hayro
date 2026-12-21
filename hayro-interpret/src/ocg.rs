@@ -3,6 +3,7 @@ use hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct OcgState {
     inactive_ocgs: Option<Arc<FxHashSet<ObjectIdentifier>>>,
     visibility_stack: Vec<bool>,

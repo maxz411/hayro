@@ -107,6 +107,9 @@ pub fn interpret_page<'a>(
         predecode_page_images(page, resources, context);
 
         interpret(page.typed_operations(), resources, context, device);
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        context.predecoded_images.clear();
     }
 
     if render_content.contains(RenderContent::ANNOTATIONS)
@@ -131,7 +134,9 @@ fn predecode_page_images<'a>(
     use rayon::prelude::*;
     use std::ops::Deref;
 
-    if resources.x_objects.len() < 2 {
+    const MAX_PREDECODE_BYTES: u64 = 64 * 1024 * 1024;
+
+    if !context.ocg_state.is_visible() || resources.x_objects.len() < 2 {
         return;
     }
     let Some(raw_stream) = page.page_stream() else {
@@ -152,9 +157,11 @@ fn predecode_page_images<'a>(
     let page_bbox = context.bbox();
     let mut ctm = context.ctm();
     let mut ctm_stack: Vec<Affine> = Vec::with_capacity(16);
+    let mut ocg_state = context.ocg_state.clone();
     let mut seen = rustc_hash::FxHashSet::<(u128, (u32, u32))>::default();
     let mut jobs: Vec<(u128, (u32, u32), ImageXObject<'a>)> = Vec::new();
     let mut total_pixels: u64 = 0;
+    let mut estimated_bytes: u64 = 0;
 
     let mut ops = page.typed_operations();
     while let Some(op) = ops.next() {
@@ -170,7 +177,42 @@ fn predecode_page_images<'a>(
             TypedInstruction::Transform(t) => {
                 ctm *= convert_transform(t);
             }
+            TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
+                let oc = bdc
+                    .1
+                    .clone()
+                    .into_name()
+                    .and_then(|name| {
+                        let r = resources.properties.get_ref(name.as_ref())?;
+                        let d = resources
+                            .properties
+                            .get::<Dict<'_>>(name)
+                            .unwrap_or_default();
+                        Some((d, r))
+                    })
+                    .or_else(|| {
+                        let (props, _) = dict_or_stream(bdc.1)?;
+                        let r = props.get_ref(OC)?;
+                        let d = props.get::<Dict<'_>>(OC).unwrap_or_default();
+                        Some((d, r))
+                    });
+
+                if let Some((dict, oc_ref)) = oc {
+                    ocg_state.begin_ocg(&dict, oc_ref.into());
+                } else {
+                    ocg_state.begin_marked_content();
+                }
+            }
+            TypedInstruction::BeginMarkedContent(_) => {
+                ocg_state.begin_marked_content();
+            }
+            TypedInstruction::EndMarkedContent(_) => {
+                ocg_state.end_marked_content();
+            }
             TypedInstruction::XObject(x) => {
+                if !ocg_state.is_visible() {
+                    continue;
+                }
                 let Some(stream) = resources.get_x_object(x.0) else {
                     continue;
                 };
@@ -188,11 +230,23 @@ fn predecode_page_images<'a>(
                 if is_stencil {
                     continue;
                 }
+                if let Some(oc_dict) = dict.get::<Dict<'_>>(OC) {
+                    if let Some(oc_ref) = dict.get_ref(OC) {
+                        ocg_state.begin_ocg(&oc_dict, oc_ref.into());
+                    } else {
+                        ocg_state.begin_ocmd(&oc_dict);
+                    }
+                    let visible = ocg_state.is_visible();
+                    ocg_state.end_marked_content();
+                    if !visible {
+                        continue;
+                    }
+                }
                 let warning_sink = context.settings.warning_sink.clone();
                 let object_cache = context.interpreter_cache.object_cache.clone();
                 let Some(img) = ImageXObject::new(
                     &stream,
-                    |cs_name| context.get_color_space(resources, cs_name),
+                    |cs_name| context.get_color_space_with_key(resources, cs_name),
                     &warning_sink,
                     &object_cache,
                     None,
@@ -210,10 +264,16 @@ fn predecode_page_images<'a>(
                 let (xa, ya) = x_y_advances(&img_transform);
                 let tw = (xa.length() * w).ceil() as u32;
                 let th = (ya.length() * h).ceil() as u32;
+                let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
+                let bytes_per_px: u64 = if img.has_mask() { 4 } else { 3 };
+                let img_bytes = pixels.saturating_mul(bytes_per_px);
+                if estimated_bytes.saturating_add(img_bytes) > MAX_PREDECODE_BYTES {
+                    continue;
+                }
                 let key = (img.cache_key(), (tw, th));
                 if seen.insert(key) {
-                    total_pixels =
-                        total_pixels.saturating_add(u64::from(img.width()) * u64::from(img.height()));
+                    total_pixels = total_pixels.saturating_add(pixels);
+                    estimated_bytes = estimated_bytes.saturating_add(img_bytes);
                     jobs.push((key.0, key.1, img));
                 }
             }
@@ -348,6 +408,7 @@ pub fn interpret<'a>(
                 context.pre_concat_transform(t);
             }
             TypedInstruction::RectPath(r) => {
+                context.set_path_is_exact_zero_len(false);
                 let rect = kurbo::Rect::new(
                     r.0.as_f64(),
                     r.1.as_f64(),
@@ -361,6 +422,7 @@ pub fn interpret<'a>(
                 *(context.sub_path_start_mut()) = p;
             }
             TypedInstruction::MoveTo(m) => {
+                context.set_path_is_exact_zero_len(false);
                 let p = Point::new(m.0.as_f64(), m.1.as_f64());
                 *(context.last_point_mut()) = p;
                 *(context.sub_path_start_mut()) = p;
@@ -415,6 +477,8 @@ pub fn interpret<'a>(
                     let last_point = *context.last_point();
                     let mut p = Point::new(m.0.as_f64(), m.1.as_f64());
                     *(context.last_point_mut()) = p;
+                    let is_exact_zero = last_point == p && context.path().elements().len() == 1;
+                    context.set_path_is_exact_zero_len(is_exact_zero);
                     if last_point == p {
                         // Add a small delta so that zero width lines can still have a round stroke.
                         p.x += 0.0001;
@@ -425,6 +489,7 @@ pub fn interpret<'a>(
             }
             TypedInstruction::CubicTo(c) => {
                 if !context.path().elements().is_empty() {
+                    context.set_path_is_exact_zero_len(false);
                     let p1 = Point::new(c.0.as_f64(), c.1.as_f64());
                     let p2 = Point::new(c.2.as_f64(), c.3.as_f64());
                     let p3 = Point::new(c.4.as_f64(), c.5.as_f64());
@@ -436,6 +501,7 @@ pub fn interpret<'a>(
             }
             TypedInstruction::CubicStartTo(c) => {
                 if !context.path().elements().is_empty() {
+                    context.set_path_is_exact_zero_len(false);
                     let p1 = *context.last_point();
                     let p2 = Point::new(c.0.as_f64(), c.1.as_f64());
                     let p3 = Point::new(c.2.as_f64(), c.3.as_f64());
@@ -447,6 +513,7 @@ pub fn interpret<'a>(
             }
             TypedInstruction::CubicEndTo(c) => {
                 if !context.path().elements().is_empty() {
+                    context.set_path_is_exact_zero_len(false);
                     let p2 = Point::new(c.0.as_f64(), c.1.as_f64());
                     let p3 = Point::new(c.2.as_f64(), c.3.as_f64());
 
@@ -720,7 +787,7 @@ pub fn interpret<'a>(
                 if let Some(x_object) = resources.get_x_object(x.0).and_then(|s| {
                     XObject::new(
                         &s,
-                        |name| context.get_color_space(resources, name),
+                        |name| context.get_color_space_with_key(resources, name),
                         &warning_sink,
                         &cache,
                         transfer_function.clone(),
@@ -735,7 +802,7 @@ pub fn interpret<'a>(
                 let cache = context.interpreter_cache.object_cache.clone();
                 if let Some(x_object) = ImageXObject::new(
                     i.0,
-                    |name| context.get_color_space(resources, name),
+                    |name| context.get_color_space_with_key(resources, name),
                     &warning_sink,
                     &cache,
                     transfer_function,
@@ -800,9 +867,202 @@ pub fn interpret<'a>(
 
     // A pending path, including `W`/`W*`, can't continue past its content stream.
     context.path_mut().truncate(0);
+    context.set_path_is_exact_zero_len(false);
     *(context.clip_mut()) = None;
 
     while context.num_states() > num_states {
         context.restore_state(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::InterpreterCache;
+    use crate::font::GlyphRun;
+    use crate::x_object::soft_mask::SoftMask;
+    use crate::{BlendMode, ClipPath, DrawMode, DrawProps, Image, ImageDrawProps};
+    use hayro_syntax::Pdf;
+    use kurbo::{BezPath, PathEl};
+
+    fn build_pdf(objects: &[&[u8]]) -> Pdf {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        Pdf::new(Arc::new(out)).expect("valid synthetic pdf")
+    }
+
+    #[test]
+    fn broken_alpha_soft_mask_is_omitted() {
+        let content = b"/GS0 gs 0 0 10 10 re f";
+        let content_obj = format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), std::str::from_utf8(content).unwrap());
+        let bad_form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /DCTDecode /Length 4 >>\nstream\n1234\nendstream";
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS0 << /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 5 0 R >> >> >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            bad_form,
+        ]);
+
+        struct CaptureMask(Vec<bool>);
+        impl<'a> Device<'a> for CaptureMask {
+            fn draw_path(&mut self, _: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+                self.0.push(props.soft_mask.is_some());
+            }
+            fn draw_rect(&mut self, _: &kurbo::Rect, props: DrawProps<'a>, _: &DrawMode) {
+                self.0.push(props.soft_mask.is_some());
+            }
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = CaptureMask(Vec::new());
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, vec![false], "broken /SMask /Alpha must be omitted");
+    }
+
+    #[test]
+    fn short_butt_stroke_kept_zero_length_butt_stroke_skipped() {
+        let content = b"0 J 0 0 m 0 0 l S 0 0 m 0.0005 0 l S 1 J 0 0 m 0 0 l S";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+        ]);
+
+        struct CaptureStrokes(Vec<Vec<PathEl>>);
+        impl<'a> Device<'a> for CaptureStrokes {
+            fn draw_path(&mut self, path: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
+                self.0.push(path.elements().to_vec());
+            }
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 100.0, 100.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = CaptureStrokes(Vec::new());
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0.len(), 2, "exact 0-len butt stroke skipped, short real butt & 0-len round kept");
+        assert_eq!(
+            dev.0[0],
+            vec![PathEl::MoveTo(Point::new(0.0, 0.0)), PathEl::LineTo(Point::new(0.0005, 0.0))]
+        );
+        assert_eq!(
+            dev.0[1],
+            vec![PathEl::MoveTo(Point::new(0.0, 0.0)), PathEl::LineTo(Point::new(0.0001, 0.0))]
+        );
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn reentrant_with_rgba_on_predecoded_image_does_not_panic() {
+        let img1 = b"<< /Type /XObject /Subtype /Image /Width 512 /Height 256 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 131072 >>\nstream\n";
+        let mut img_obj = Vec::from(&img1[..]);
+        img_obj.resize(img_obj.len() + 131_072, 128);
+        img_obj.extend_from_slice(b"\nendstream");
+        let content = b"q 512 0 0 256 0 0 cm /Im1 Do Q q 512 0 0 256 0 0 cm /Im2 Do Q";
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 512 256] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>",
+            content_obj.as_bytes(),
+            &img_obj,
+            &img_obj,
+        ]);
+
+        struct ReentrantDevice(usize);
+        impl<'a> Device<'a> for ReentrantDevice {
+            fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
+            fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+            fn push_clip_path(&mut self, _: &ClipPath) {}
+            fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
+            fn pop_clip(&mut self) {}
+            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn pop_transparency_group(&mut self) {}
+            fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
+                if let Image::Raster(r) = img {
+                    let td = Some((512, 256));
+                    r.with_rgba(
+                        |_, _| {
+                            self.0 += 1;
+                            r.with_rgba(|_, _| { self.0 += 1; }, td);
+                        },
+                        td,
+                    );
+                }
+            }
+        }
+
+        let page = &pdf.pages()[0];
+        let cache = InterpreterCache::new();
+        let mut ctx = Context::new(
+            Affine::IDENTITY,
+            kurbo::Rect::new(0.0, 0.0, 512.0, 256.0),
+            &cache,
+            page.xref(),
+            InterpreterSettings::default(),
+        );
+        let mut dev = ReentrantDevice(0);
+        interpret_page(page, &mut ctx, &mut dev);
+        assert_eq!(dev.0, 4);
     }
 }

@@ -85,15 +85,17 @@ impl RasterImage<'_> {
         target_dimension: Option<(u32, u32)>,
     ) {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if let Some(td) = target_dimension
-            && let Some(decoded) = self
-                .predecoded
-                .borrow_mut()
-                .take_if(|(dim, _)| *dim == td)
-                .map(|(_, d)| d)
         {
-            func(decoded.image, decoded.alpha);
-            return;
+            let predecoded = target_dimension.and_then(|td| {
+                self.predecoded
+                    .borrow_mut()
+                    .take_if(|(dim, _)| *dim == td)
+                    .map(|(_, d)| d)
+            });
+            if let Some(decoded) = predecoded {
+                func(decoded.image, decoded.alpha);
+                return;
+            }
         }
         if let Some(decoded) = self.xobject.decoded_image(target_dimension) {
             func(decoded.image, decoded.alpha);
@@ -108,16 +110,21 @@ impl RasterImage<'_> {
         source_crop: Option<(u32, u32, u32, u32)>,
     ) {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if source_crop.is_none()
-            && let Some(td) = target_dimension
-            && let Some(decoded) = self
-                .predecoded
-                .borrow_mut()
-                .take_if(|(dim, _)| *dim == td)
-                .map(|(_, d)| d)
         {
-            func(decoded.image, decoded.alpha, None);
-            return;
+            let predecoded = if source_crop.is_none() {
+                target_dimension.and_then(|td| {
+                    self.predecoded
+                        .borrow_mut()
+                        .take_if(|(dim, _)| *dim == td)
+                        .map(|(_, d)| d)
+                })
+            } else {
+                None
+            };
+            if let Some(decoded) = predecoded {
+                func(decoded.image, decoded.alpha, None);
+                return;
+            }
         }
         if let Some((decoded, origin)) =
             self.xobject.decoded_image_cropped(target_dimension, source_crop)

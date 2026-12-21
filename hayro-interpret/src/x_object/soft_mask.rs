@@ -14,7 +14,6 @@ use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::{Affine, Rect, Vec2};
 use smallvec::smallvec;
-use std::cell::OnceCell;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
@@ -32,8 +31,7 @@ pub enum MaskType {
 struct Repr<'a> {
     dict_key: u128,
     parent_resources_key: Option<u128>,
-    group_stream: Stream<'a>,
-    group: OnceCell<Option<FormXObject<'a>>>,
+    group: FormXObject<'a>,
     group_bbox: Rect,
     mask_type: MaskType,
     parent_resources: Resources<'a>,
@@ -87,13 +85,7 @@ impl<'a> SoftMask<'a> {
         parent_resources: Resources<'a>,
     ) -> Option<Self> {
         let group_stream = dict.get::<Stream<'_>>(G)?;
-        let group_dict = group_stream.dict();
-        let bbox_arr = group_dict.get::<[f32; 4]>(BBOX)?;
-        let group_matrix = Affine::new(
-            group_dict
-                .get::<[f64; 6]>(MATRIX)
-                .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-        );
+        let group = FormXObject::new(&group_stream)?;
         let transfer_function = dict
             .get::<Object<'_>>(TR)
             .and_then(|o| Function::new(&o))
@@ -101,7 +93,7 @@ impl<'a> SoftMask<'a> {
         let (mask_type, background) = match dict.get::<Name<'_>>(S)?.deref() {
             LUMINOSITY => {
                 let cs = ColorSpace::new(
-                    group_dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
+                    group.dict.get::<Dict<'_>>(GROUP)?.get::<Object<'_>>(CS)?,
                     &context.interpreter_cache.object_cache,
                 )?;
                 let color = dict
@@ -119,21 +111,22 @@ impl<'a> SoftMask<'a> {
             _ => return None,
         };
         let nesting_depth = context.nesting_depth().saturating_add(1);
-        let parent_resources_key = (!group_dict.contains_key(RESOURCES))
+        let parent_resources_key = group
+            .resources
+            .is_none()
             .then(|| parent_resources.cache_key());
         let root_transform = context.ctm();
-        let group_bbox = (root_transform * group_matrix).transform_rect_bbox(Rect::new(
-            bbox_arr[0] as f64,
-            bbox_arr[1] as f64,
-            bbox_arr[2] as f64,
-            bbox_arr[3] as f64,
+        let group_bbox = (root_transform * group.matrix).transform_rect_bbox(Rect::new(
+            group.bbox[0] as f64,
+            group.bbox[1] as f64,
+            group.bbox[2] as f64,
+            group.bbox[3] as f64,
         ));
 
         Some(Self(Rc::new(Repr {
             dict_key: dict.cache_key(),
             parent_resources_key,
-            group_stream,
-            group: OnceCell::new(),
+            group,
             group_bbox,
             mask_type,
             root_transform,
@@ -155,15 +148,6 @@ impl<'a> SoftMask<'a> {
 
     /// Interpret the contents of the mask into the given device, translated by `offset`.
     pub fn interpret_with_offset(&self, device: &mut impl Device<'a>, offset: Vec2) {
-        let Some(group) = self
-            .0
-            .group
-            .get_or_init(|| FormXObject::new(&self.0.group_stream))
-            .as_ref()
-        else {
-            return;
-        };
-
         let root_transform = if offset == Vec2::ZERO {
             self.0.root_transform
         } else {
@@ -184,7 +168,9 @@ impl<'a> SoftMask<'a> {
             state,
             self.0.nesting_depth,
         );
-        group.draw(&self.0.parent_resources, &mut ctx, device);
+        self.0
+            .group
+            .draw(&self.0.parent_resources, &mut ctx, device);
     }
 
     /// Return the transformed bounding box of the soft mask group.
