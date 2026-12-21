@@ -197,7 +197,8 @@ impl Renderer<'_> {
 
         let has_alpha = alpha_data.is_some();
         let mut may_have_transparency = has_alpha;
-        let needs_resize = x_scale < 1.0 || y_scale < 1.0;
+        let too_large = img_width > u32::from(u16::MAX) || img_height > u32::from(u16::MAX);
+        let needs_resize = x_scale < 1.0 || y_scale < 1.0 || too_large;
 
         // Crop large axis-aligned images to visible bounds without altering resampling phase.
         let mut resize_subrect: Option<(usize, usize, usize, usize)> = None;
