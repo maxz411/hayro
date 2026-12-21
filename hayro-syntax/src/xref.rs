@@ -564,11 +564,34 @@ impl XRef {
         self.get_with(id, &ctx)
     }
 
+    /// Return the object with the given identifier, or `None` where the
+    /// cross-reference data doesn't lead to it, without rebuilding that data
+    /// the way [`XRef::get`] does then.
+    #[allow(private_bounds)]
+    pub fn get_unrepaired<'a, T>(&'a self, id: ObjectIdentifier) -> Option<T>
+    where
+        T: ObjectLike<'a>,
+    {
+        self.get_inner(id, &ReaderContext::new(self, false), false)
+    }
+
     #[allow(private_bounds)]
     pub(crate) fn get_with<'a, T>(
         &'a self,
         id: ObjectIdentifier,
         ctx: &ReaderContext<'a>,
+    ) -> Option<T>
+    where
+        T: ObjectLike<'a>,
+    {
+        self.get_inner(id, ctx, true)
+    }
+
+    fn get_inner<'a, T>(
+        &'a self,
+        id: ObjectIdentifier,
+        ctx: &ReaderContext<'a>,
+        may_repair: bool,
     ) -> Option<T>
     where
         T: ObjectLike<'a>,
@@ -605,7 +628,7 @@ impl XRef {
                     }
                 };
 
-                self.repair_and_get(id, caller_ctx, was_repaired)
+                self.repair_and_get(id, caller_ctx, was_repaired || !may_repair)
             }
             EntryType::ObjStream(obj_stram_gen_num, index) => {
                 let obj_stream_id = ObjectIdentifier::new(obj_stram_gen_num, 0);
@@ -629,7 +652,7 @@ impl XRef {
                     return object_stream.get(index, &ctx);
                 }
 
-                self.repair_and_get(id, caller_ctx, was_repaired)
+                self.repair_and_get(id, caller_ctx, was_repaired || !may_repair)
             }
         }
     }

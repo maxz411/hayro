@@ -35,6 +35,7 @@ std::fs::write("out.pdf", layer.apply(&pdf, None).unwrap()).unwrap();
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod numbers;
 mod read;
 mod syntax;
 mod tail;
@@ -214,12 +215,50 @@ pub enum Edit {
 /// writer and the same postcondition as [`Layer::update`], so it gives the
 /// verdict a save would. A file `hayro` had to repair never can.
 ///
+/// What it returns carries what every later [`Layer::write`] to this file
+/// needs, so a write doesn't read the whole file again.
+///
 /// An encrypted file takes a layer like any other, encrypted the way its
 /// `/Encrypt` prescribes. Whether its permissions allow annotating
 /// ([`Encryption::permissions`](hayro_syntax::Encryption::permissions)) is
 /// for the caller to honour.
-pub fn check(pdf: &Pdf) -> Result<(), Error> {
-    write::check(pdf)
+pub fn check(pdf: &Pdf) -> Result<Editable, Error> {
+    let editable = Editable::new(pdf)?;
+    write::check(pdf, &editable)?;
+    Ok(editable)
+}
+
+/// What writing to one file needs to know about all of it, from [`check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Editable {
+    /// The first object number no object in the file defines or mentions.
+    first_free: u32,
+    /// The file it describes, by where its bytes are and how many there are.
+    base: (usize, usize),
+}
+
+impl Editable {
+    fn new(pdf: &Pdf) -> Result<Self, Error> {
+        Ok(Self {
+            first_free: numbers::first_free(pdf)?,
+            base: Self::identify(pdf),
+        })
+    }
+
+    fn identify(pdf: &Pdf) -> (usize, usize) {
+        let data = pdf.data().as_ref();
+        (data.as_ptr() as usize, data.len())
+    }
+
+    /// The first free object number of `pdf`: this one's when it describes
+    /// `pdf`'s bytes, else read again.
+    fn first_free(&self, pdf: &Pdf) -> Result<u32, Error> {
+        if self.base == Self::identify(pdf) {
+            Ok(self.first_free)
+        } else {
+            numbers::first_free(pdf)
+        }
+    }
 }
 
 /// A list of annotation edits over a PDF that is never modified.
@@ -245,9 +284,16 @@ impl Layer {
     ///
     /// The update is generated to start at absolute byte `offset` of the
     /// saved file, which must be at least the length of `base`; bytes between
-    /// the two are left to the caller. `modified` (Unix seconds) becomes the
-    /// `/M` date of every annotation written. An empty layer gives no bytes.
-    pub fn write(&self, base: &Pdf, offset: usize, modified: Option<i64>) -> Result<Update, Error> {
+    /// the two are left to the caller. `editable` is what [`check`] returned
+    /// for `base`. `modified` (Unix seconds) becomes the `/M` date of every
+    /// annotation written. An empty layer gives no bytes.
+    pub fn write(
+        &self,
+        base: &Pdf,
+        editable: &Editable,
+        offset: usize,
+        modified: Option<i64>,
+    ) -> Result<Update, Error> {
         if self.edits.is_empty() {
             return Ok(Update {
                 bytes: Vec::new(),
@@ -257,7 +303,7 @@ impl Layer {
         if offset < base.data().as_ref().len() {
             return Err(Error::OffsetInsideBase);
         }
-        write::write(self, base, offset, modified)
+        write::write(self, base, editable.first_free(base)?, offset, modified)
     }
 
     /// [`Layer::write`], verified: the update is returned only after `hayro`
@@ -270,7 +316,20 @@ impl Layer {
         offset: usize,
         modified: Option<i64>,
     ) -> Result<Vec<u8>, Error> {
-        let update = self.write(base, offset, modified)?;
+        if self.edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.update_with(base, &Editable::new(base)?, offset, modified)
+    }
+
+    pub(crate) fn update_with(
+        &self,
+        base: &Pdf,
+        editable: &Editable,
+        offset: usize,
+        modified: Option<i64>,
+    ) -> Result<Vec<u8>, Error> {
+        let update = self.write(base, editable, offset, modified)?;
         if update.bytes.is_empty() {
             return Ok(update.bytes);
         }
@@ -286,7 +345,10 @@ impl Layer {
     /// [`Layer::update`] is.
     pub fn apply(&self, base: &Pdf, modified: Option<i64>) -> Result<Vec<u8>, Error> {
         let base_bytes = base.data().as_ref();
-        let update = self.write(base, base_bytes.len(), modified)?;
+        if self.edits.is_empty() {
+            return Ok(base_bytes.to_vec());
+        }
+        let update = self.write(base, &Editable::new(base)?, base_bytes.len(), modified)?;
         let mut out = Vec::with_capacity(base_bytes.len() + update.bytes.len());
         out.extend_from_slice(base_bytes);
         out.extend_from_slice(&update.bytes);

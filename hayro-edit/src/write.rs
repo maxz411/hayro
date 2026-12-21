@@ -116,21 +116,19 @@ struct Writer {
 pub(crate) fn write(
     layer: &Layer,
     pdf: &Pdf,
+    first_free: u32,
     offset: usize,
     modified: Option<i64>,
 ) -> Result<Update, Error> {
     let tail = tail::read(pdf)?;
     intact(pdf, &tail)?;
-    // New objects go above every object the file indexes, whatever /Size says.
-    let indexed = match pdf.xref().highest_object_number() {
-        Some(n) => n.checked_add(1).ok_or(Error::Damaged)?,
-        None => 0,
-    };
     let mut u = Writer {
         crypt: pdf.encryption(),
         no_random: Cell::new(false),
         modified,
-        next: indexed.max(tail.size),
+        // New objects go above every object the file defines or mentions,
+        // whatever /Size says.
+        next: first_free.max(tail.size),
         objects: BTreeMap::new(),
     };
     let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
@@ -180,6 +178,7 @@ pub(crate) fn write(
                     .items
                     .push((reference(id), Some(id), Item::Written(id)));
                 expected.written.insert(id, annotation.clone());
+                expected.edits.insert(id, i);
                 let popup = match annotation.kind {
                     Kind::Text => Some(u.alloc()?),
                     _ => None,
@@ -214,6 +213,7 @@ pub(crate) fn write(
                     item.2 = Item::Written(*object);
                 }
                 expected.written.insert(*object, annotation.clone());
+                expected.edits.insert(*object, i);
             }
             Edit::Remove { object, .. } => {
                 position(*object)?;
@@ -256,7 +256,7 @@ pub(crate) fn write(
 
 /// Whether an edit to any page saves: a dry run of a layer that adds a
 /// mark to every page, through the same writer and postcondition as a save.
-pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
+pub(crate) fn check(pdf: &Pdf, editable: &crate::Editable) -> Result<(), Error> {
     let mark = Annotation {
         ink: vec![vec![kurbo::Point::ZERO]],
         ..Annotation::new(Kind::Ink, [0.0; 3])
@@ -270,7 +270,7 @@ pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
             .collect(),
     };
     layer
-        .update(pdf, pdf.data().as_ref().len(), None)
+        .update_with(pdf, editable, pdf.data().as_ref().len(), None)
         .map(|_| ())
 }
 

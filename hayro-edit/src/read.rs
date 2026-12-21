@@ -5,7 +5,7 @@ use crate::{Annotation, Found, Kind, flags};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use hayro_syntax::page::Page;
-use kurbo::{Point, Rect, Vec2};
+use kurbo::{Point, Rect, Shape, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The page's highlight, underline, strike-out, ink and text annotations.
@@ -62,20 +62,42 @@ pub fn shared(pdf: &Pdf) -> BTreeSet<ObjectIdentifier> {
 /// Whether the renderer draws the annotation's normal appearance, by its
 /// rule: `/AP /N` is a stream, or a dictionary of states with the one `/AS`
 /// names or `/Off`, which decodes and has a `/BBox`, and there is a `/Rect`.
+/// The renderer scales the form's `/BBox`, as `f32` through its `/Matrix`,
+/// onto the `/Rect`, as `f32`: that must be a finite, non-zero scale, or
+/// nothing shows.
 fn painted(dict: &Dict<'_>) -> bool {
     let stream = match dict
         .get::<Dict<'_>>("AP")
         .and_then(|ap| ap.get::<Object<'_>>("N"))
     {
-        Some(Object::Stream(stream)) => Some(stream),
-        Some(Object::Dict(states)) => dict
+        Some(Object::Stream(stream)) => stream,
+        Some(Object::Dict(states)) => match dict
             .get::<Name<'_>>("AS")
             .and_then(|state| states.get::<Stream<'_>>(state.as_ref()))
-            .or_else(|| states.get::<Stream<'_>>("Off")),
-        _ => None,
+            .or_else(|| states.get::<Stream<'_>>("Off"))
+        {
+            Some(stream) => stream,
+            None => return false,
+        },
+        _ => return false,
     };
-    stream.is_some_and(|s| s.decoded().is_ok() && s.dict().get::<[f32; 4]>("BBox").is_some())
-        && dict.get::<[f64; 4]>("Rect").is_some()
+    let (Some(bbox), Some(rect)) = (
+        stream.dict().get::<[f32; 4]>("BBox"),
+        dict.get::<hayro_syntax::object::Rect>("Rect"),
+    ) else {
+        return false;
+    };
+    let matrix = stream
+        .dict()
+        .get::<[f64; 6]>("Matrix")
+        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let [x0, y0, x1, y1] = bbox.map(f64::from);
+    let drawn =
+        (kurbo::Affine::new(matrix) * Rect::new(x0, y0, x1, y1).to_path(0.1)).bounding_box();
+    let sx = rect.width() / drawn.width();
+    let sy = rect.height() / drawn.height();
+    let placed = [sx, sy, rect.x0 - sx * drawn.x0, rect.y0 - sy * drawn.y0];
+    stream.decoded().is_ok() && sx != 0.0 && sy != 0.0 && placed.iter().all(|v| v.is_finite())
 }
 
 /// The annotation, unless it is a reply or flagged invisible, hidden or

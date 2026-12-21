@@ -94,9 +94,13 @@ fn thousand_pages() {
         }],
     };
     let len = bytes.len();
-    time("update, one stroke", 20, || {
-        one.update(&pdf, len, None).unwrap()
-    });
+    let editable = time("check", 5, || hayro_edit::check(&pdf).unwrap());
+    let written = |layer: &Layer| {
+        let update = layer.write(&pdf, &editable, len, None).unwrap();
+        let saved = Pdf::new([bytes.as_slice(), &update.bytes].concat()).unwrap();
+        update.expected.verify(&pdf, &saved).unwrap();
+    };
+    time("write and verify, one stroke", 20, || written(&one));
     let ten = Layer {
         edits: (0..10)
             .map(|i| Edit::Add {
@@ -105,8 +109,8 @@ fn thousand_pages() {
             })
             .collect(),
     };
-    time("update, ten pages", 20, || {
-        ten.update(&pdf, len, None).unwrap()
+    time("write and verify, ten pages", 20, || written(&ten));
+    time("update (scans the file), one stroke", 20, || {
+        one.update(&pdf, len, None).unwrap()
     });
-    time("check", 5, || hayro_edit::check(&pdf).unwrap());
 }

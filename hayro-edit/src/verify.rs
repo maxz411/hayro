@@ -39,9 +39,17 @@ pub struct Expected {
     pub(crate) removed: BTreeMap<usize, BTreeSet<ObjectIdentifier>>,
     /// The model each written annotation holds.
     pub(crate) written: BTreeMap<ObjectIdentifier, Annotation>,
+    /// The edit that wrote each annotation.
+    pub(crate) edits: BTreeMap<ObjectIdentifier, usize>,
 }
 
 impl Expected {
+    /// The index, in the layer's edits, of the add or replacement that wrote
+    /// `object`; `None` for an object the update doesn't write.
+    pub fn edit(&self, object: ObjectIdentifier) -> Option<usize> {
+        self.edits.get(&object).copied()
+    }
+
     /// Whether `saved`, the base followed by the update this was recorded
     /// with, reads as `base` with exactly the layer's edits: the same trailer
     /// and pages, every page unchanged but for `/Annots`, each edited page's

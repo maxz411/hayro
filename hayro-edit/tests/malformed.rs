@@ -235,7 +235,7 @@ fn quads_round_trip_through_a_checked_file() {
     // A well-formed file still passes the stricter check.
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /ProcSet [/PDF] >> >>";
     let pdf = Pdf::new(build(&page_objects(page), None)).unwrap();
-    assert_eq!(hayro_edit::check(&pdf), Ok(()));
+    assert!(hayro_edit::check(&pdf).is_ok());
     let highlight = Annotation {
         quads: vec![[
             Point::new(20.0, 140.0),
@@ -246,7 +246,7 @@ fn quads_round_trip_through_a_checked_file() {
         ..Annotation::new(Kind::Highlight, [1.0, 1.0, 0.0])
     };
     let saved = Pdf::new(layer(vec![add(0, highlight)]).apply(&pdf, None).unwrap()).unwrap();
-    assert_eq!(hayro_edit::check(&saved), Ok(()));
+    assert!(hayro_edit::check(&saved).is_ok());
     let resources = saved.pages()[0].raw().get::<Dict<'_>>("Resources").unwrap();
     assert!(resources.contains_key("ProcSet"));
 }
@@ -556,4 +556,57 @@ fn a_generation_past_the_update_field_is_never_lost() {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].annotation.contents, "new");
     }
+}
+
+#[test]
+fn a_dangling_reference_never_gets_a_target() {
+    // Page two's content is object 6, which the file never defines: new
+    // objects must not become it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R >>".into(),
+        stream(CONTENT),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let editable = hayro_edit::check(&pdf).unwrap();
+    let edits = layer(vec![add(0, note("x"))]);
+    let update = edits
+        .write(&pdf, &editable, pdf.data().as_ref().len(), None)
+        .unwrap();
+    let saved = Pdf::new([pdf.data().as_ref(), &update.bytes].concat()).unwrap();
+    assert_eq!(update.expected.verify(&pdf, &saved), Ok(()));
+    assert_eq!(annotations(&saved.pages()[0]).len(), 1);
+    assert!(saved.pages()[1].raw().get::<Dict<'_>>("Contents").is_none());
+    assert!(
+        saved
+            .xref()
+            .get::<Dict<'_>>(ObjectIdentifier::new(6, 0))
+            .is_none()
+    );
+}
+
+#[test]
+fn an_appearance_the_renderer_collapses_is_refused() {
+    // At x = 2^29 an f32 steps by 64, so a 20-point note's /BBox and /Rect
+    // read as zero wide where the renderer parses them.
+    let x = 536_870_912.0;
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{x} 0 {} 200] >>",
+            x + 200.0
+        ),
+    ];
+    let pdf = Pdf::new(build(&objects, None)).unwrap();
+    let mark = Annotation {
+        rect: Rect::new(x + 10.0, 10.0, x + 30.0, 30.0),
+        ..note("x")
+    };
+    assert_eq!(
+        layer(vec![add(0, mark)]).apply(&pdf, None),
+        Err(Error::Damaged)
+    );
 }
