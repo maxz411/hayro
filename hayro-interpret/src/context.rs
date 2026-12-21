@@ -494,7 +494,6 @@ fn closed_5_point_rect(path: &BezPath) -> Option<Rect> {
 }
 
 fn check_axis_aligned_rect(path: &BezPath, points: [Point; 5]) -> Option<Rect> {
-
     let mut previous_axis = None;
     for edge in points.windows(2) {
         let same_x = edge[0].x.is_nearly_equal(edge[1].x);

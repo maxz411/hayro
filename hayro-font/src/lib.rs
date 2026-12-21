@@ -347,7 +347,10 @@ impl OutlineGlyph {
     /// Return a fast cache key for the glyph outline.
     #[inline]
     pub fn cache_key(&self) -> (u128, Option<GlyphId>) {
-        (self.program.content_hash(), (!self.hidden).then_some(self.id))
+        (
+            self.program.content_hash(),
+            (!self.hidden).then_some(self.id),
+        )
     }
 
     /// Returns the Unicode code point for this glyph, if available.

@@ -246,10 +246,12 @@ impl Renderer<'_> {
                         let full_transform = props.transform * glyph.transform();
                         let [_, b, _, d, _, _] = full_transform.as_coeffs();
                         let ppem = d.abs() * 1000.0;
-                        let want_hint =
-                            hint && b == 0.0 && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
+                        let want_hint = hint
+                            && b == 0.0
+                            && (MIN_HINTING_PPEM..=MAX_HINTING_PPEM).contains(&ppem);
 
-                        let (key, x, y, hit) = self.lookup_cached_glyph(id, want_hint, full_transform);
+                        let (key, x, y, hit) =
+                            self.lookup_cached_glyph(id, want_hint, full_transform);
                         let cached = match hit {
                             Some(cached) => cached,
                             None => {
@@ -290,8 +292,12 @@ impl Renderer<'_> {
                         };
 
                         let id = outline_key(outline);
-                        let (path, transform, _) =
-                            self.fill_outline(outline, id, props.transform * glyph.transform(), hint);
+                        let (path, transform, _) = self.fill_outline(
+                            outline,
+                            id,
+                            props.transform * glyph.transform(),
+                            hint,
+                        );
                         self.ctx.set_paint(color);
                         self.ctx.set_transform(transform);
                         self.ctx.fill_path(path.as_ref());

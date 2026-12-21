@@ -455,8 +455,7 @@ impl ColorSpace {
         }
 
         let ranges = match &self.0 {
-            ColorSpaceRepr::Other(other)
-                if matches!(other.as_ref(), ColorSpaceType::ICCBased(icc) if icc.is_lab()) =>
+            ColorSpaceRepr::Other(other) if matches!(other.as_ref(), ColorSpaceType::ICCBased(icc) if icc.is_lab()) =>
             {
                 smallvec![(0.0, 100.0), (-128.0, 127.0), (-128.0, 127.0)]
             }

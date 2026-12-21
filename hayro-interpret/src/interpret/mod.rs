@@ -316,8 +316,7 @@ fn predecode_page_images<'a>(
                 };
                 let w = img.width() as f64;
                 let h = img.height() as f64;
-                let img_transform =
-                    ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
+                let img_transform = ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
                 let bbox = img_transform.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w, h));
                 if !bbox.overlaps(page_bbox) {
                     continue;
@@ -965,7 +964,9 @@ mod tests {
             out.extend_from_slice(b"\nendobj\n");
         }
         let xref_pos = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
         for off in offsets {
             out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
@@ -982,7 +983,11 @@ mod tests {
     #[test]
     fn broken_alpha_soft_mask_is_omitted() {
         let content = b"/GS0 gs 0 0 10 10 re f";
-        let content_obj = format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), std::str::from_utf8(content).unwrap());
+        let content_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            std::str::from_utf8(content).unwrap()
+        );
         let bad_form = b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Filter /DCTDecode /Length 4 >>\nstream\n1234\nendstream";
         let pdf = build_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -1004,7 +1009,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
         }
@@ -1056,7 +1069,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                 if let Image::Raster(r) = img {
@@ -1064,7 +1085,12 @@ mod tests {
                     r.with_rgba(
                         |_, _| {
                             self.0 += 1;
-                            r.with_rgba(|_, _| { self.0 += 1; }, td);
+                            r.with_rgba(
+                                |_, _| {
+                                    self.0 += 1;
+                                },
+                                td,
+                            );
                         },
                         td,
                     );
@@ -1123,7 +1149,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                 if let Image::Raster(r) = img {
@@ -1226,11 +1260,20 @@ mod tests {
             impl<'a> Device<'a> for CaptureMaskDims {
                 fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
                 fn draw_rect(&mut self, _: &kurbo::Rect, _: DrawProps<'a>, _: &DrawMode) {}
-                fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+                fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {
+                }
                 fn push_clip_path(&mut self, _: &ClipPath) {}
                 fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
                 fn pop_clip(&mut self) {}
-                fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+                fn push_transparency_group(
+                    &mut self,
+                    _: f32,
+                    _: Option<SoftMask<'a>>,
+                    _: BlendMode,
+                    _: bool,
+                    _: bool,
+                ) {
+                }
                 fn pop_transparency_group(&mut self) {}
                 fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                     if let Image::Raster(r) = img {
@@ -1347,7 +1390,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
         }
@@ -1394,11 +1445,23 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                 if let Image::Raster(r) = img {
-                    for crop in [(u32::MAX, 0, 1, 1), (0, u32::MAX, 1, 1), (u32::MAX, u32::MAX, 2, 2)] {
+                    for crop in [
+                        (u32::MAX, 0, 1, 1),
+                        (0, u32::MAX, 1, 1),
+                        (u32::MAX, u32::MAX, 2, 2),
+                    ] {
                         r.with_rgba_cropped(
                             |data, _, origin| {
                                 self.0.push((data.width(), data.height(), origin));
@@ -1461,7 +1524,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                 if let Image::Raster(r) = img
@@ -1487,7 +1558,10 @@ mod tests {
             InterpreterSettings::default(),
         );
         interpret_page(page, &mut ctx, &mut text_dev);
-        assert_eq!(text_dev.saw_predecoded, 0, "default device must not predecode images");
+        assert_eq!(
+            text_dev.saw_predecoded, 0,
+            "default device must not predecode images"
+        );
 
         let mut raster_dev = InspectPredecode {
             want_predecode: true,
@@ -1501,7 +1575,10 @@ mod tests {
             InterpreterSettings::default(),
         );
         interpret_page(page, &mut ctx, &mut raster_dev);
-        assert_eq!(raster_dev.saw_predecoded, 2, "opting-in device should receive predecoded images");
+        assert_eq!(
+            raster_dev.saw_predecoded, 2,
+            "opting-in device should receive predecoded images"
+        );
     }
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -1544,7 +1621,15 @@ mod tests {
             fn push_clip_path(&mut self, _: &ClipPath) {}
             fn push_clip_rect(&mut self, _: &kurbo::Rect) {}
             fn pop_clip(&mut self) {}
-            fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+            fn push_transparency_group(
+                &mut self,
+                _: f32,
+                _: Option<SoftMask<'a>>,
+                _: BlendMode,
+                _: bool,
+                _: bool,
+            ) {
+            }
             fn pop_transparency_group(&mut self) {}
             fn draw_image(&mut self, img: Image<'a, '_>, _: ImageDrawProps<'a>) {
                 if let Image::Raster(r) = img {
@@ -1584,7 +1669,10 @@ mod tests {
             InterpreterSettings::default(),
         );
         interpret_page(page, &mut ctx, &mut dev);
-        assert_eq!(dev.consumed, 2, "predecoded slot must be consumed on cropped draw");
+        assert_eq!(
+            dev.consumed, 2,
+            "predecoded slot must be consumed on cropped draw"
+        );
         assert_eq!(dev.checked_pixels, 2);
     }
 }

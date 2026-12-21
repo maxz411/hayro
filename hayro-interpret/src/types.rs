@@ -132,8 +132,9 @@ impl RasterImage<'_> {
                 return;
             }
         }
-        if let Some((decoded, origin)) =
-            self.xobject.decoded_image_cropped(target_dimension, source_crop)
+        if let Some((decoded, origin)) = self
+            .xobject
+            .decoded_image_cropped(target_dimension, source_crop)
         {
             func(decoded.image, decoded.alpha, origin);
         }

@@ -347,7 +347,12 @@ impl HorizontalFilter {
             {
                 const KAPPA: f32 = 1.230_174_1;
                 const INV_KAPPA: f32 = 1.0 / KAPPA;
-                copy_scaled(simd, &mut self.low[1..=self.num_low], low_row, KAPPA * row_scale);
+                copy_scaled(
+                    simd,
+                    &mut self.low[1..=self.num_low],
+                    low_row,
+                    KAPPA * row_scale,
+                );
                 copy_scaled(
                     simd,
                     &mut self.high[1..=self.num_high],
@@ -685,7 +690,6 @@ fn filter_fused_2d_core<S: Simd>(
     final_offset: f32,
     cancel: Cancel<'_>,
 ) -> Result<()> {
-
     #[inline(always)]
     fn is_low_row(r: usize, low_first: bool) -> bool {
         r.is_multiple_of(2) == low_first
@@ -718,7 +722,14 @@ fn filter_fused_2d_core<S: Simd>(
             }
         };
 
-        lift_samples(simd, current, neighbor(above), neighbor(below), &f_simd, &f_scalar);
+        lift_samples(
+            simd,
+            current,
+            neighbor(above),
+            neighbor(below),
+            &f_simd,
+            &f_scalar,
+        );
     }
 
     let mut low_v = 0_usize;
@@ -785,7 +796,9 @@ fn filter_fused_2d_core<S: Simd>(
                             #[inline(always)]
                             |s, left, right| s + ((left + right) * 0.5).floor() + off_v,
                             #[inline(always)]
-                            |s, left, right| s + math::floor_f32((left + right) * 0.5) + final_offset,
+                            |s, left, right| {
+                                s + math::floor_f32((left + right) * 0.5) + final_offset
+                            },
                         );
                     }
                 }
@@ -793,7 +806,11 @@ fn filter_fused_2d_core<S: Simd>(
                 if has_offset && t >= 3 {
                     let r2 = t - 3;
                     if is_low_row(r2, low_first) {
-                        add_offset(simd, &mut coefficients[r2 * width..(r2 + 1) * width], final_offset);
+                        add_offset(
+                            simd,
+                            &mut coefficients[r2 * width..(r2 + 1) * width],
+                            final_offset,
+                        );
                     }
                 }
             }
@@ -814,7 +831,11 @@ fn filter_fused_2d_core<S: Simd>(
             if has_offset {
                 for r in height.saturating_sub(2)..height {
                     if is_low_row(r, low_first) {
-                        add_offset(simd, &mut coefficients[r * width..(r + 1) * width], final_offset);
+                        add_offset(
+                            simd,
+                            &mut coefficients[r * width..(r + 1) * width],
+                            final_offset,
+                        );
                     }
                 }
             }
@@ -921,7 +942,9 @@ fn filter_fused_2d_core<S: Simd>(
                             #[inline(always)]
                             |s, left, right| (left + right).mul_add(neg_alpha, s) + off_v,
                             #[inline(always)]
-                            |s, left, right| math::mul_add(left + right, NEG_ALPHA, s) + final_offset,
+                            |s, left, right| {
+                                math::mul_add(left + right, NEG_ALPHA, s) + final_offset
+                            },
                         );
                     }
                 }
@@ -929,7 +952,11 @@ fn filter_fused_2d_core<S: Simd>(
                 if has_offset && t >= 5 {
                     let r5 = t - 5;
                     if is_low_row(r5, low_first) {
-                        add_offset(simd, &mut coefficients[r5 * width..(r5 + 1) * width], final_offset);
+                        add_offset(
+                            simd,
+                            &mut coefficients[r5 * width..(r5 + 1) * width],
+                            final_offset,
+                        );
                     }
                 }
             }
@@ -998,7 +1025,14 @@ fn filter_vertical<S: Simd>(
             }
         };
 
-        lift_samples(simd, current, neighbor(above), neighbor(below), &f_simd, &f_scalar);
+        lift_samples(
+            simd,
+            current,
+            neighbor(above),
+            neighbor(below),
+            &f_simd,
+            &f_scalar,
+        );
     }
 
     // Row-pipelined wavefront keeps the active lifting window inside L1 cache instead of

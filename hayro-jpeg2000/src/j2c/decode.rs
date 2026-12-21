@@ -56,7 +56,8 @@ pub(crate) fn decode<'a>(
             let tile_plane_bytes = max_tile_samples
                 .saturating_mul(header.component_infos.len())
                 .saturating_mul(size_of::<f32>());
-            (MAX_TILE_BATCH_BYTES / tile_plane_bytes.max(1)).min(rayon::current_num_threads().max(1))
+            (MAX_TILE_BATCH_BYTES / tile_plane_bytes.max(1))
+                .min(rayon::current_num_threads().max(1))
         } else {
             0
         }
@@ -73,7 +74,12 @@ pub(crate) fn decode<'a>(
             let decoded_tiles = tile_batch
                 .par_iter()
                 .map_init(
-                    || (DecompositionStorage::default(), TileDecodeContext::default()),
+                    || {
+                        (
+                            DecompositionStorage::default(),
+                            TileDecodeContext::default(),
+                        )
+                    },
                     |(storage, tile_ctx), tile| {
                         cancel.check()?;
                         let progression_iterator = progression_iterator(tile, header)?;
@@ -625,7 +631,12 @@ fn decode_component_tile_bit_planes_into<'a>(
             let decoded_blocks = jobs
                 .par_iter()
                 .map_init(
-                    || (BitPlaneDecodeContext::default(), BitPlaneDecodeBuffers::default()),
+                    || {
+                        (
+                            BitPlaneDecodeContext::default(),
+                            BitPlaneDecodeBuffers::default(),
+                        )
+                    },
                     |(bp_ctx, bp_buffers), job| -> Result<DecodedCodeBlock> {
                         cancel.check()?;
                         let sub_band = &storage.sub_bands[job.sub_band_idx];
@@ -774,9 +785,8 @@ fn decode_sub_band_bitplanes(
                         if coefficient.is_zero() {
                             continue;
                         }
-                        *output =
-                            coefficient.reconstructed_no_roi(coefficient_state, irreversible)
-                                * dequantization_step;
+                        *output = coefficient.reconstructed_no_roi(coefficient_state, irreversible)
+                            * dequantization_step;
                     }
 
                     base_idx += sub_width;
@@ -793,11 +803,9 @@ fn decode_sub_band_bitplanes(
                         if coefficient.is_zero() {
                             continue;
                         }
-                        *output = coefficient.reconstructed(
-                            coefficient_state,
-                            irreversible,
-                            roi_shift,
-                        ) * dequantization_step;
+                        *output =
+                            coefficient.reconstructed(coefficient_state, irreversible, roi_shift)
+                                * dequantization_step;
                     }
 
                     base_idx += sub_width;
@@ -870,7 +878,6 @@ fn store_output<'a>(
     sample_count: usize,
     cancel: Cancel<'_>,
 ) -> Result<bool> {
-
     let component_tile = ComponentTile::new(tile, component_info);
     let resolution_tile = ResolutionTile::new(
         component_tile,

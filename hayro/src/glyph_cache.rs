@@ -67,12 +67,7 @@ impl Renderer<'_> {
         Some(rasterized)
     }
 
-    pub(crate) fn draw_cached_glyph(
-        &mut self,
-        cached: &CachedGlyph,
-        x: i32,
-        y: i32,
-    ) {
+    pub(crate) fn draw_cached_glyph(&mut self, cached: &CachedGlyph, x: i32, y: i32) {
         let (width, height) = (cached.pixmap.width(), cached.pixmap.height());
         self.ctx.set_transform(Affine::translate((
             f64::from(x) + f64::from(cached.x),

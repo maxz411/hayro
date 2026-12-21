@@ -114,10 +114,8 @@ impl<'a> BitReader<'a> {
         }
         if self.marker == 0 && self.pos + 8 <= self.data.len() {
             let word = u64::from_be_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
-            let has_ff = ((!word).wrapping_sub(0x0101_0101_0101_0101)
-                & word
-                & 0x8080_8080_8080_8080)
-                != 0;
+            let has_ff =
+                ((!word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080) != 0;
             if !has_ff {
                 if self.bits == 0 {
                     self.buf = word;
@@ -787,10 +785,8 @@ pub(crate) fn decode(
             use rayon::prelude::*;
             let out_rows_per_iv = rows_per_iv * mcu_out_h;
             let chunk_bytes = out_rows_per_iv * out_w * num_comp;
-            let ok = out
-                .par_chunks_mut(chunk_bytes)
-                .enumerate()
-                .try_for_each(|(iv_idx, out_chunk)| -> Option<()> {
+            let ok = out.par_chunks_mut(chunk_bytes).enumerate().try_for_each(
+                |(iv_idx, out_chunk)| -> Option<()> {
                     let my_start = iv_idx * rows_per_iv;
                     let my_end = (my_start + rows_per_iv).min(mcus_y);
                     let mut br = BitReader::new(data, starts[iv_idx]);
@@ -870,7 +866,8 @@ pub(crate) fn decode(
                         }
                     }
                     Some(())
-                });
+                },
+            );
             if ok.is_some() {
                 return Some(FilterResult {
                     data: Cow::Owned(out),
@@ -919,14 +916,28 @@ pub(crate) fn decode(
                 for by in 0..cv {
                     for bx in 0..ch {
                         if scale_div == 2 {
-                            decode_block_4x4(&mut br, dc_t, ac_t, qt, &mut dc_preds[ci], &mut blk4)?;
+                            decode_block_4x4(
+                                &mut br,
+                                dc_t,
+                                ac_t,
+                                qt,
+                                &mut dc_preds[ci],
+                                &mut blk4,
+                            )?;
                             for r in 0..4 {
                                 let dst_off = (by * 4 + r) * plane_w + bx * 4;
                                 comp_bufs[ci][dst_off..dst_off + 4]
                                     .copy_from_slice(&blk4[r * 4..r * 4 + 4]);
                             }
                         } else {
-                            decode_block_2x2(&mut br, dc_t, ac_t, qt, &mut dc_preds[ci], &mut blk2)?;
+                            decode_block_2x2(
+                                &mut br,
+                                dc_t,
+                                ac_t,
+                                qt,
+                                &mut dc_preds[ci],
+                                &mut blk2,
+                            )?;
                             for r in 0..2 {
                                 let dst_off = (by * 2 + r) * plane_w + bx * 2;
                                 comp_bufs[ci][dst_off..dst_off + 2]
@@ -972,11 +983,7 @@ pub(crate) fn decode(
 }
 
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn find_restart_intervals(
-    data: &[u8],
-    scan_start: usize,
-    expected: usize,
-) -> Option<Vec<usize>> {
+fn find_restart_intervals(data: &[u8], scan_start: usize, expected: usize) -> Option<Vec<usize>> {
     let mut starts = Vec::with_capacity(expected);
     starts.push(scan_start);
     let mut pos = scan_start;
@@ -986,7 +993,10 @@ fn find_restart_intervals(
         #[cfg(feature = "unsafe")]
         let next_ff = memchr::memchr(0xFF, &data[pos..]).map(|off| pos + off);
         #[cfg(not(feature = "unsafe"))]
-        let next_ff = data[pos..].iter().position(|&b| b == 0xFF).map(|off| pos + off);
+        let next_ff = data[pos..]
+            .iter()
+            .position(|&b| b == 0xFF)
+            .map(|off| pos + off);
 
         let Some(mut i) = next_ff else {
             break;
@@ -1102,8 +1112,7 @@ fn write_mcu_pixels(
                 core::array::from_fn(|i| (h_max / comps[i].h_samp as usize).trailing_zeros());
             let sy: [u32; 4] =
                 core::array::from_fn(|i| (v_max / comps[i].v_samp as usize).trailing_zeros());
-            let cw: [usize; 4] =
-                core::array::from_fn(|i| comps[i].h_samp as usize * block_out);
+            let cw: [usize; 4] = core::array::from_fn(|i| comps[i].h_samp as usize * block_out);
 
             for y in 0..rows_in_mcu {
                 let r0 = (y >> sy[0]) * cw[0];
@@ -1190,16 +1199,30 @@ mod tests {
         let mut dc_pred = 32_767_i32;
         let mut br4 = BitReader::new(&extreme_bits, 0);
         assert!(
-            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
-                .is_some()
+            decode_block_4x4(
+                &mut br4,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out4
+            )
+            .is_some()
         );
 
         let mut out2 = [0_u8; 4];
         let mut dc_pred = 32_767_i32;
         let mut br2 = BitReader::new(&extreme_bits, 0);
         assert!(
-            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
-                .is_some()
+            decode_block_2x2(
+                &mut br2,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out2
+            )
+            .is_some()
         );
 
         // 2) DC predictor stepping out of [-32768, 32767] fails decode.
@@ -1208,14 +1231,28 @@ mod tests {
         let mut dc_pred = 32_767_i32;
         let mut br4 = BitReader::new(&dc_overflow_bits, 0);
         assert!(
-            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
-                .is_none()
+            decode_block_4x4(
+                &mut br4,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out4
+            )
+            .is_none()
         );
         let mut dc_pred = 32_767_i32;
         let mut br2 = BitReader::new(&dc_overflow_bits, 0);
         assert!(
-            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
-                .is_none()
+            decode_block_2x2(
+                &mut br2,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out2
+            )
+            .is_none()
         );
 
         // 3) Invalid baseline DC category (s = 12) fails decode: bits `110...` = 0xC0.
@@ -1223,14 +1260,28 @@ mod tests {
         let mut dc_pred = 0;
         let mut br4 = BitReader::new(&bad_dc_cat, 0);
         assert!(
-            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
-                .is_none()
+            decode_block_4x4(
+                &mut br4,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out4
+            )
+            .is_none()
         );
         let mut dc_pred = 0;
         let mut br2 = BitReader::new(&bad_dc_cat, 0);
         assert!(
-            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
-                .is_none()
+            decode_block_2x2(
+                &mut br2,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out2
+            )
+            .is_none()
         );
 
         // 4) Invalid baseline AC category (s = 11) fails decode: DC `0` + AC `110` = 0b0110_0000 = 0x60.
@@ -1238,14 +1289,28 @@ mod tests {
         let mut dc_pred = 0;
         let mut br4 = BitReader::new(&bad_ac_cat, 0);
         assert!(
-            decode_block_4x4(&mut br4, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out4)
-                .is_none()
+            decode_block_4x4(
+                &mut br4,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out4
+            )
+            .is_none()
         );
         let mut dc_pred = 0;
         let mut br2 = BitReader::new(&bad_ac_cat, 0);
         assert!(
-            decode_block_2x2(&mut br2, &dc_table, &ac_table, &qt_max, &mut dc_pred, &mut out2)
-                .is_none()
+            decode_block_2x2(
+                &mut br2,
+                &dc_table,
+                &ac_table,
+                &qt_max,
+                &mut dc_pred,
+                &mut out2
+            )
+            .is_none()
         );
     }
 

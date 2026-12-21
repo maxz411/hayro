@@ -184,11 +184,7 @@ pub fn x_y_advances(transform: &kurbo::Affine) -> (kurbo::Vec2, kurbo::Vec2) {
 
 /// Compute the target pixel dimensions for image decoding from the image's
 /// device transform so predecoding and the decoder always use the same hint.
-pub fn image_decode_hint(
-    transform: &kurbo::Affine,
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32)> {
+pub fn image_decode_hint(transform: &kurbo::Affine, width: u32, height: u32) -> Option<(u32, u32)> {
     let (x, y) = x_y_advances(transform);
     let tw = (x.length() * f64::from(width)).ceil() as u32;
     let th = (y.length() * f64::from(height)).ceil() as u32;

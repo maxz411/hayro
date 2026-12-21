@@ -166,11 +166,7 @@ impl Renderer<'_> {
         self.ctx.set_transform(image_transform);
     }
 
-    fn draw_image(
-        &mut self,
-        image_data: impl Into<RenderImageData>,
-        alpha_data: Option<LumaData>,
-    ) {
+    fn draw_image(&mut self, image_data: impl Into<RenderImageData>, alpha_data: Option<LumaData>) {
         let mut image_data = image_data.into();
         let mut alpha_data = alpha_data;
         let mut cur_transform = *self.ctx.transform();
@@ -227,8 +223,12 @@ impl Renderer<'_> {
             let axis_aligned = (b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0)
                 || (a == 0.0 && d == 0.0 && b != 0.0 && c != 0.0);
             if axis_aligned {
-                let mut vis =
-                    Rect::new(0.0, 0.0, f64::from(self.ctx.width()), f64::from(self.ctx.height()));
+                let mut vis = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(self.ctx.width()),
+                    f64::from(self.ctx.height()),
+                );
                 for r in self.clip_stack.iter().flatten() {
                     vis = vis.intersect(r.abs());
                 }
@@ -865,7 +865,12 @@ fn pack_rgb_opaque(rgb: &[u8]) -> Vec<u8> {
         out.par_chunks_mut(CHUNK_PX * 4)
             .zip(rgb.par_chunks(CHUNK_PX * 3))
             .for_each(|(dst_c, src_c)| {
-                for (dst, src) in dst_c.as_chunks_mut::<4>().0.iter_mut().zip(src_c.as_chunks::<3>().0) {
+                for (dst, src) in dst_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_c.as_chunks::<3>().0)
+                {
                     *dst = [src[0], src[1], src[2], 255];
                 }
             });
@@ -901,19 +906,22 @@ fn pack_rgb_alpha(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
             });
         return out;
     }
-    for ((dst, src), &a) in out
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(chunks)
-        .zip(alpha)
-    {
+    for ((dst, src), &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks).zip(alpha) {
         *dst = [src[0], src[1], src[2], a];
     }
     out
 }
 
-fn crop_bytes(data: &[u8], width: u32, height: u32, channels: usize, x0: u32, y0: u32, cw: u32, ch: u32) -> Option<Vec<u8>> {
+fn crop_bytes(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+) -> Option<Vec<u8>> {
     let src_stride = (width as usize).checked_mul(channels)?;
     let expected = src_stride.checked_mul(height as usize)?;
     if data.len() < expected {
@@ -977,7 +985,9 @@ fn resize_image_data(
     if let Some(plan) = FastDownscalePlan::new(src_width, src_height, new_width, new_height) {
         let out = if let Some((dx0, dy0, ow, oh)) = subrect {
             match pixel_format {
-                ImagePixelFormat::Luma => plan.resample_subrect::<1>(level, &data, dx0, dy0, ow, oh),
+                ImagePixelFormat::Luma => {
+                    plan.resample_subrect::<1>(level, &data, dx0, dy0, ow, oh)
+                }
                 ImagePixelFormat::Rgb => plan.resample_subrect::<3>(level, &data, dx0, dy0, ow, oh),
                 ImagePixelFormat::PremultipliedRgba => {
                     plan.resample_subrect::<4>(level, &data, dx0, dy0, ow, oh)
@@ -1070,7 +1080,10 @@ fn downscale_with_alpha<const N: usize>(
                 plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
                 plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
             );
-            return (pack_premult_rgba::<N>(&resized_color, &resized_alpha), subrect);
+            return (
+                pack_premult_rgba::<N>(&resized_color, &resized_alpha),
+                subrect,
+            );
         }
         premultiply_with_alpha::<N>(level, &mut color, &alpha);
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]

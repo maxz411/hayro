@@ -47,19 +47,13 @@ impl<'a> ArithmeticDecoder<'a> {
                 self.shift_count = 8;
             } else {
                 self.base_pointer += 1;
-                self.c = self
-                    .c
-                    .wrapping_add(0xfe00)
-                    .wrapping_sub((b1 as u32) << 9);
+                self.c = self.c.wrapping_add(0xfe00).wrapping_sub((b1 as u32) << 9);
                 self.shift_count = 7;
             }
         } else {
             self.base_pointer += 1;
             let next = self.current_byte();
-            self.c = self
-                .c
-                .wrapping_add(0xff00)
-                .wrapping_sub((next as u32) << 8);
+            self.c = self.c.wrapping_add(0xff00).wrapping_sub((next as u32) << 8);
             self.shift_count = 8;
         }
     }

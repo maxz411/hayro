@@ -166,12 +166,13 @@ fn build_axis_plan(src_len: usize, dst_len: usize) -> Option<AxisPlan> {
 
 impl FastDownscalePlan {
     pub(crate) fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Self> {
-        let (src_w, src_h, dst_w, dst_h) =
-            (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
-        if dst_w == 0
-            || dst_h == 0
-            || (src_w == dst_w && src_h == dst_h)
-            || src_w * src_h < 32_768
+        let (src_w, src_h, dst_w, dst_h) = (
+            src_w as usize,
+            src_h as usize,
+            dst_w as usize,
+            dst_h as usize,
+        );
+        if dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) || src_w * src_h < 32_768
         {
             return None;
         }
@@ -324,10 +325,7 @@ impl FastDownscalePlan {
         if out_w * out_h >= 131_072 && out_h >= strip_h * 4 {
             use rayon::prelude::*;
             let threads = rayon::current_num_threads().max(1);
-            let rows_per_task = (out_h / (threads * 2))
-                .max(strip_h)
-                .div_ceil(strip_h)
-                * strip_h;
+            let rows_per_task = (out_h / (threads * 2)).max(strip_h).div_ceil(strip_h) * strip_h;
             out.par_chunks_mut(dst_stride * rows_per_task)
                 .enumerate()
                 .for_each_init(
@@ -339,8 +337,7 @@ impl FastDownscalePlan {
                         while y < block_h {
                             let h = (block_h - y).min(strip_h);
                             let v_out = &mut strip[..h * src_stride];
-                            let out_chunk =
-                                &mut out_block[y * dst_stride..(y + h) * dst_stride];
+                            let out_chunk = &mut out_block[y * dst_stride..(y + h) * dst_stride];
                             fearless_simd::dispatch!(level, simd => {
                                 match &self.vert {
                                     AxisPlan::Fixed4(v_taps) => {
@@ -494,13 +491,19 @@ fn run_horiz_simd<S: Simd, const N: usize>(
             let h_spans = &spans[dx0..dx1];
             match N {
                 1 => {
-                    horiz_general_luma_simd(simd, h_src, src_stride, out, dst_stride, h_spans, weights);
+                    horiz_general_luma_simd(
+                        simd, h_src, src_stride, out, dst_stride, h_spans, weights,
+                    );
                 }
                 3 => {
-                    horiz_general_rgb_simd(simd, h_src, src_stride, out, dst_stride, h_spans, weights);
+                    horiz_general_rgb_simd(
+                        simd, h_src, src_stride, out, dst_stride, h_spans, weights,
+                    );
                 }
                 4 => {
-                    horiz_general_rgba_simd(simd, h_src, src_stride, out, dst_stride, h_spans, weights);
+                    horiz_general_rgba_simd(
+                        simd, h_src, src_stride, out, dst_stride, h_spans, weights,
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -595,13 +598,7 @@ fn vertical_fixed4_simd<S: Simd>(
             }
         }
 
-        for ((((out, &a), &b), &c), &d) in dst_tail
-            .iter_mut()
-            .zip(r0t)
-            .zip(r1t)
-            .zip(r2t)
-            .zip(r3t)
-        {
+        for ((((out, &a), &b), &c), &d) in dst_tail.iter_mut().zip(r0t).zip(r1t).zip(r2t).zip(r3t) {
             *out = ((128
                 + u32::from(a) * u32::from(w0)
                 + u32::from(b) * u32::from(w1)
@@ -682,9 +679,22 @@ fn horiz_fixed4_luma_simd<S: Simd>(
                 ($off:expr, $w:expr) => {{
                     let p = s + $off;
                     let bytes: [u8; 16] = [
-                        rows[0][p], rows[1][p], rows[2][p], rows[3][p], rows[4][p], rows[5][p],
-                        rows[6][p], rows[7][p], rows[8][p], rows[9][p], rows[10][p], rows[11][p],
-                        rows[12][p], rows[13][p], rows[14][p], rows[15][p],
+                        rows[0][p],
+                        rows[1][p],
+                        rows[2][p],
+                        rows[3][p],
+                        rows[4][p],
+                        rows[5][p],
+                        rows[6][p],
+                        rows[7][p],
+                        rows[8][p],
+                        rows[9][p],
+                        rows[10][p],
+                        rows[11][p],
+                        rows[12][p],
+                        rows[13][p],
+                        rows[14][p],
+                        rows[15][p],
                     ];
                     let (lo, hi) = simd.widen_u8x16(u8x16::from_slice(simd, &bytes));
                     let vw = u16x8::splat(simd, $w);
@@ -760,9 +770,22 @@ fn horiz_general_luma_simd<S: Simd>(
             for (k, &w) in ws.iter().enumerate() {
                 let p = s + k;
                 let bytes: [u8; 16] = [
-                    rows[0][p], rows[1][p], rows[2][p], rows[3][p], rows[4][p], rows[5][p],
-                    rows[6][p], rows[7][p], rows[8][p], rows[9][p], rows[10][p], rows[11][p],
-                    rows[12][p], rows[13][p], rows[14][p], rows[15][p],
+                    rows[0][p],
+                    rows[1][p],
+                    rows[2][p],
+                    rows[3][p],
+                    rows[4][p],
+                    rows[5][p],
+                    rows[6][p],
+                    rows[7][p],
+                    rows[8][p],
+                    rows[9][p],
+                    rows[10][p],
+                    rows[11][p],
+                    rows[12][p],
+                    rows[13][p],
+                    rows[14][p],
+                    rows[15][p],
                 ];
                 let (lo, hi) = simd.widen_u8x16(u8x16::from_slice(simd, &bytes));
                 let vw = u16x8::splat(simd, w);

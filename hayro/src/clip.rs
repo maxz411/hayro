@@ -15,7 +15,8 @@ impl Renderer<'_> {
 
     pub(super) fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.push_clip_path_inner(&clip_path.path, clip_path.fill);
-        self.clip_stack.push(path_as_axis_aligned_rect(&clip_path.path));
+        self.clip_stack
+            .push(path_as_axis_aligned_rect(&clip_path.path));
     }
 
     pub(super) fn push_clip_rect(&mut self, rect: &Rect) {

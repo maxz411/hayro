@@ -466,8 +466,7 @@ impl PageBitmap {
                     cancel.check()?;
                     let y0 = chunk_idx * ROWS_PER_CHUNK;
                     for (dy, out) in out_chunk.chunks_exact_mut(width).enumerate() {
-                        let row =
-                            &self.bitmap.data[(y0 + dy) * stride..(y0 + dy + 1) * stride];
+                        let row = &self.bitmap.data[(y0 + dy) * stride..(y0 + dy + 1) * stride];
                         for (&word, out) in row.iter().zip(out.chunks_mut(32)) {
                             if word == 0 {
                                 out.fill(0xFF);
@@ -485,11 +484,7 @@ impl PageBitmap {
 
         let mask = row_mask(copy_work(self.width())) as usize;
 
-        for (y, (row, out)) in self
-            .rows()
-            .zip(buf.chunks_exact_mut(width))
-            .enumerate()
-        {
+        for (y, (row, out)) in self.rows().zip(buf.chunks_exact_mut(width)).enumerate() {
             if y & mask == mask {
                 cancel.check()?;
             }

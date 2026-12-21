@@ -581,11 +581,9 @@ impl<'a> TypedIter<'a> {
                         nums[s + 3],
                     ))
                 }
-                b"g" if count >= 1 => {
-                    TypedInstruction::NonStrokeColorDeviceGray(NonStrokeColorDeviceGray(
-                        nums[count - 1],
-                    ))
-                }
+                b"g" if count >= 1 => TypedInstruction::NonStrokeColorDeviceGray(
+                    NonStrokeColorDeviceGray(nums[count - 1]),
+                ),
                 b"G" if count >= 1 => {
                     TypedInstruction::StrokeColorDeviceGray(StrokeColorDeviceGray(nums[count - 1]))
                 }
@@ -1027,7 +1025,10 @@ mod tests {
         assert_eq!(first.operands.len(), 1);
 
         let mut typed = TypedIter::new(stream);
-        assert!(matches!(typed.next(), Some(TypedInstruction::InlineImage(_))));
+        assert!(matches!(
+            typed.next(),
+            Some(TypedInstruction::InlineImage(_))
+        ));
         assert!(matches!(typed.next(), Some(TypedInstruction::MoveTo(_))));
         assert!(typed.next().is_none());
     }

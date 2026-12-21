@@ -165,8 +165,7 @@ impl<'a> ImageXObject<'a> {
             soft_mask = None;
         }
 
-        let image_bbox =
-            transform.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
+        let image_bbox = transform.transform_rect_bbox(Rect::new(0.0, 0.0, width, height));
         device.push_image_transparency_group(
             context.fill_paint().alpha,
             std::mem::take(&mut soft_mask),
@@ -184,17 +183,16 @@ impl<'a> ImageXObject<'a> {
             })
         } else {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            let predecoded = if !context.predecoded_images.is_empty()
-                && self.transfer_function.is_none()
-            {
-                let hint = crate::util::image_decode_hint(&transform, self.width, self.height);
-                context
-                    .predecoded_images
-                    .remove(&(self.cache_key(), hint))
-                    .map(|d| (hint, d))
-            } else {
-                None
-            };
+            let predecoded =
+                if !context.predecoded_images.is_empty() && self.transfer_function.is_none() {
+                    let hint = crate::util::image_decode_hint(&transform, self.width, self.height);
+                    context
+                        .predecoded_images
+                        .remove(&(self.cache_key(), hint))
+                        .map(|d| (hint, d))
+                } else {
+                    None
+                };
             Image::Raster(RasterImage {
                 xobject: self.clone(),
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]

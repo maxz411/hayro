@@ -111,8 +111,9 @@ impl EncodedShadingPattern {
         if self.color_space.convert(encoded, &mut rgb).is_some() {
             let alpha = if self.color_space.is_none() { 0.0 } else { 1.0 };
             for px in rgb.as_chunks::<3>().0 {
-                let c = AlphaColor::from_rgba8(px[0], px[1], px[2], if alpha == 0.0 { 0 } else { 255 })
-                    .components();
+                let c =
+                    AlphaColor::from_rgba8(px[0], px[1], px[2], if alpha == 0.0 { 0 } else { 255 })
+                        .components();
                 out.push(self.finish(c));
             }
         } else {
