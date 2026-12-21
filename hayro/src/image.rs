@@ -197,12 +197,11 @@ impl Renderer<'_> {
 
         let has_alpha = alpha_data.is_some();
         let mut may_have_transparency = has_alpha;
-        let too_large = img_width > u32::from(u16::MAX) || img_height > u32::from(u16::MAX);
-        let needs_resize = x_scale < 1.0 || y_scale < 1.0 || too_large;
+        let mut needs_resize = x_scale < 1.0 || y_scale < 1.0;
 
         // Crop large axis-aligned images to visible bounds without altering resampling phase.
         let mut resize_subrect: Option<(usize, usize, usize, usize)> = None;
-        let (new_width, new_height) = if needs_resize {
+        let (mut new_width, mut new_height) = if needs_resize {
             let w = (img_width as f32 * x_scale)
                 .ceil()
                 .max(1.0)
@@ -290,6 +289,13 @@ impl Renderer<'_> {
                     }
                 }
             }
+        }
+
+        // Pixmaps are at most `u16::MAX` pixels wide and tall.
+        if !needs_resize && (img_width > u32::from(u16::MAX) || img_height > u32::from(u16::MAX)) {
+            new_width = img_width.min(u32::from(u16::MAX / 2));
+            new_height = img_height.min(u32::from(u16::MAX / 2));
+            needs_resize = true;
         }
 
         let mut needs_premultiplication = has_alpha;
