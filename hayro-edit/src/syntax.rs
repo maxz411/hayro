@@ -13,26 +13,22 @@ pub(crate) struct RawEntry<'a> {
     pub(crate) value: &'a [u8],
 }
 
-/// The entries of a dictionary's raw bytes (`<< ... >>`), in file order.
-pub(crate) fn dict_entries(data: &[u8]) -> Vec<RawEntry<'_>> {
+/// The entries of a dictionary's raw bytes (`<< ... >>`), in file order, or
+/// `None` when something in it isn't a key followed by a value, so the
+/// entries wouldn't account for the whole dictionary.
+pub(crate) fn dict_entries(data: &[u8]) -> Option<Vec<RawEntry<'_>>> {
     let mut r = Reader::new(data);
     let mut out = Vec::new();
     r.skip_white_spaces_and_comments();
-    if r.forward_tag(b"<<").is_none() {
-        return out;
-    }
+    r.forward_tag(b"<<")?;
     loop {
         r.skip_white_spaces_and_comments();
-        if r.at_end() || r.forward_tag(b">>").is_some() {
+        if r.forward_tag(b">>").is_some() {
             break;
         }
-        let Some(raw_key) = r.skip::<Name<'_>>(false) else {
-            break;
-        };
+        let raw_key = r.skip::<Name<'_>>(false)?;
         r.skip_white_spaces_and_comments();
-        let Some(value) = r.skip::<MaybeRef<Object<'_>>>(false) else {
-            break;
-        };
+        let value = r.skip::<MaybeRef<Object<'_>>>(false)?;
         let key =
             Name::new(&raw_key[1..]).map_or_else(|| raw_key[1..].to_vec(), |n| n.as_ref().to_vec());
         out.push(RawEntry {
@@ -41,26 +37,30 @@ pub(crate) fn dict_entries(data: &[u8]) -> Vec<RawEntry<'_>> {
             value,
         });
     }
-    out
+    r.skip_white_spaces_and_comments();
+    r.at_end().then_some(out)
 }
 
-/// The items of an array's raw inner bytes, as written.
-pub(crate) fn array_items(data: &[u8]) -> Vec<&[u8]> {
+/// The items of an array's raw bytes, with its brackets (`[ ... ]`) or
+/// without them as `Array::data` gives them, or `None` when they don't
+/// account for the whole array.
+pub(crate) fn array_items(data: &[u8]) -> Option<Vec<&[u8]>> {
     let mut r = Reader::new(data);
     let mut out = Vec::new();
     r.skip_white_spaces_and_comments();
-    let _ = r.forward_tag(b"[");
+    let bracketed = r.forward_tag(b"[").is_some();
     loop {
         r.skip_white_spaces_and_comments();
-        if r.at_end() || r.forward_tag(b"]").is_some() {
+        if bracketed && r.forward_tag(b"]").is_some() || !bracketed && r.at_end() {
             break;
         }
-        let Some(item) = r.skip::<MaybeRef<Object<'_>>>(false) else {
-            break;
-        };
-        out.push(item);
+        if r.peek_byte() == Some(b']') {
+            return None;
+        }
+        out.push(r.skip::<MaybeRef<Object<'_>>>(false)?);
     }
-    out
+    r.skip_white_spaces_and_comments();
+    r.at_end().then_some(out)
 }
 
 /// A number with at most four decimals and no exponent.
@@ -195,11 +195,20 @@ mod tests {
     #[test]
     fn entries() {
         let d = b"<< /A 1 0 R /B [1 (x]) 2] /C#20d << /D /E >> >>";
-        let e = dict_entries(d);
+        let e = dict_entries(d).unwrap();
         assert_eq!(e.len(), 3);
         assert_eq!(e[0].value, b"1 0 R");
         assert_eq!(e[1].value, b"[1 (x]) 2]");
         assert_eq!(e[2].key, b"C d");
-        assert_eq!(array_items(b"[1 0 R 2 0 R]"), [&b"1 0 R"[..], b"2 0 R"]);
+        assert_eq!(
+            array_items(b"[1 0 R 2 0 R]").unwrap(),
+            [&b"1 0 R"[..], b"2 0 R"]
+        );
+        // A stray token means the entries don't cover the dictionary.
+        assert!(dict_entries(b"<< /A 1 7 /B 2 >>").is_none());
+        assert!(dict_entries(b"<< /A 1").is_none());
+        assert!(array_items(b"[1 0 R").is_none());
+        assert_eq!(array_items(b"1 0 R 2").unwrap(), [&b"1 0 R"[..], b"2"]);
+        assert!(array_items(b"1 0 R ]").is_none());
     }
 }

@@ -42,7 +42,7 @@ impl core::fmt::Display for DecryptionError {
 
 impl core::error::Error for DecryptionError {}
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Decryptor {
     key: Vec<u8>,
     strings: Cipher,
@@ -59,12 +59,32 @@ pub(crate) struct Decryptor {
     source: (Vec<u8>, Vec<u8>),
 }
 
+// The key and the password stay out of debug output.
+impl core::fmt::Debug for Decryptor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decryptor")
+            .field("strings", &self.strings)
+            .field("streams", &self.streams)
+            .field("permissions", &self.permissions)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The password a file is opened with, and possibly a decryptor from the same
 /// file opened before, whose key is reused when the file is encrypted the same way.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Secret {
     password: Vec<u8>,
     known: Option<crate::sync::Arc<Decryptor>>,
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Secret")
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Secret {

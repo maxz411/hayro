@@ -1,15 +1,21 @@
 //! Writing a layer as an incremental update.
+//!
+//! Where the writer can't account for the whole of what it rewrites, such as
+//! a dictionary with stray tokens or a page written inline in `/Kids`, it
+//! refuses with [`Error::Damaged`] rather than write a wrong file.
 
 use crate::appearance::{self, Appearance};
 use crate::syntax::{array_items, date, dict_entries, num, string, text_bytes};
 use crate::tail::{self, Tail};
 use crate::{Annotation, Edit, Error, Kind, Layer, flags};
-use core::fmt::Write;
+use core::cell::Cell;
 use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::Page;
 use hayro_syntax::reader::{Reader, ReaderExt};
 use hayro_syntax::{Encryption, Pdf};
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::io::Write;
 
 /// Keys of an annotation dictionary the model and the writer cover. A replaced
 /// annotation keeps every other entry.
@@ -32,6 +38,8 @@ const MODELLED: &[&[u8]] = &[
 
 /// A page's `/Annots` while the layer is applied.
 struct PageAnnots<'a> {
+    /// The page's own object.
+    id: ObjectIdentifier,
     /// Each entry as written, with its object if it is a reference.
     items: Vec<(Vec<u8>, Option<ObjectIdentifier>)>,
     /// The array the entries come from, to copy direct ones.
@@ -41,6 +49,8 @@ struct PageAnnots<'a> {
 struct Update {
     /// How new strings and streams are encrypted, for an encrypted base.
     crypt: Option<Encryption>,
+    /// Set when there was no random source for an AES initialization vector.
+    no_random: Cell<bool>,
     modified: Option<i64>,
     next: u32,
     objects: BTreeMap<ObjectIdentifier, Vec<u8>>,
@@ -53,23 +63,32 @@ pub(crate) fn update(
     modified: Option<i64>,
 ) -> Result<Vec<u8>, Error> {
     let tail = tail::read(pdf)?;
+    // New objects go above every object the file indexes, whatever /Size says.
+    let indexed = match pdf.xref().highest_object_number() {
+        Some(n) => n.checked_add(1).ok_or(Error::Damaged)?,
+        None => 0,
+    };
     let mut u = Update {
         crypt: pdf.encryption(),
+        no_random: Cell::new(false),
         modified,
-        next: tail.size,
+        next: indexed.max(tail.size),
         objects: BTreeMap::new(),
     };
     let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
 
-    for edit in &layer.edits {
+    for (i, edit) in layer.edits.iter().enumerate() {
         let index = match edit {
             Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => {
                 *page
             }
         };
         let page = pdf.pages().get(index).ok_or(Error::PageOutOfRange(index))?;
-        let page_id = page.raw().obj_id().ok_or(Error::Damaged)?;
-        let annots = pages.entry(index).or_insert_with(|| PageAnnots::read(page));
+        let annots = match pages.entry(index) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(PageAnnots::read(pdf, page)?),
+        };
+        let page_id = annots.id;
         let position = |object: ObjectIdentifier| {
             annots
                 .items
@@ -83,10 +102,13 @@ pub(crate) fn update(
 
         match edit {
             Edit::Add { annotation, .. } => {
-                let id = u.alloc();
+                let id = u.alloc()?;
                 annots.items.push((reference(id), Some(id)));
-                let popup = (annotation.kind == Kind::Text).then(|| u.alloc());
-                u.annotation(id, annotation, page_id, popup, None);
+                let popup = match annotation.kind {
+                    Kind::Text => Some(u.alloc()?),
+                    _ => None,
+                };
+                u.annotation(id, annotation, page_id, popup, None)?;
                 if let Some(popup) = popup {
                     u.popup(popup, id, page_id, annotation);
                     annots.items.push((reference(popup), Some(popup)));
@@ -96,6 +118,10 @@ pub(crate) fn update(
                 object, annotation, ..
             } => {
                 position(*object)?;
+                // A later edit of the same object decides what it holds.
+                if superseded(&layer.edits[i + 1..], *object) {
+                    continue;
+                }
                 let original = pdf
                     .xref()
                     .get::<Dict<'_>>(*object)
@@ -103,7 +129,7 @@ pub(crate) fn update(
                         page: index,
                         object: *object,
                     })?;
-                u.annotation(*object, annotation, page_id, None, Some(&original));
+                u.annotation(*object, annotation, page_id, None, Some(&original))?;
             }
             Edit::Remove { object, .. } => {
                 let at = position(*object)?;
@@ -128,91 +154,143 @@ pub(crate) fn update(
         u.annots(page, annots)?;
     }
 
-    Ok(u.finish(&tail, offset))
+    u.finish(&tail, offset)
+}
+
+/// Whether every page can take edits: the trailer and cross-references are
+/// the file's own, and each page is an object of its own whose dictionary and
+/// `/Annots` the writer can copy whole.
+pub(crate) fn check(pdf: &Pdf) -> Result<(), Error> {
+    tail::read(pdf)?;
+    let u = Update {
+        crypt: None,
+        no_random: Cell::new(false),
+        modified: None,
+        next: 0,
+        objects: BTreeMap::new(),
+    };
+    for page in pdf.pages().iter() {
+        let annots = PageAnnots::read(pdf, page)?;
+        u.entries(&mut Vec::new(), annots.id, page.raw(), |_| true)?;
+    }
+    Ok(())
+}
+
+/// Whether one of `later` replaces or removes `object` again.
+fn superseded(later: &[Edit], object: ObjectIdentifier) -> bool {
+    later.iter().any(|e| {
+        matches!(e, Edit::Replace { object: o, .. } | Edit::Remove { object: o, .. } if *o == object)
+    })
 }
 
 impl<'a> PageAnnots<'a> {
-    fn read(page: &Page<'a>) -> Self {
-        let array = page.raw().get::<Array<'a>>("Annots");
-        let items = array
-            .as_ref()
-            .map(|a| {
-                array_items(a.data())
-                    .into_iter()
-                    .map(|raw| {
-                        let id = Reader::new(raw)
-                            .read_without_context::<ObjRef>()
-                            .map(ObjectIdentifier::from);
-                        (raw.to_vec(), id)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self { items, array }
+    fn read(pdf: &Pdf, page: &Page<'a>) -> Result<Self, Error> {
+        let raw = page.raw();
+        // The page must be an object of its own: one written inline in /Kids
+        // reports its container's identifier, which the update would replace.
+        let id = raw.obj_id().ok_or(Error::Damaged)?;
+        let own = pdf.xref().get::<Dict<'_>>(id).ok_or(Error::Damaged)?;
+        if own.data() != raw.data() {
+            return Err(Error::Damaged);
+        }
+        let array = raw.get::<Array<'a>>("Annots");
+        let items = match &array {
+            Some(a) => array_items(a.data())
+                .ok_or(Error::Damaged)?
+                .into_iter()
+                .map(|raw| {
+                    let id = Reader::new(raw)
+                        .read_without_context::<ObjRef>()
+                        .map(ObjectIdentifier::from);
+                    (raw.to_vec(), id)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(Self { id, items, array })
     }
 }
 
 impl Update {
-    fn alloc(&mut self) -> ObjectIdentifier {
+    fn alloc(&mut self) -> Result<ObjectIdentifier, Error> {
         let id = ObjectIdentifier::new(self.next, 0);
-        self.next += 1;
-        id
+        self.next = self.next.checked_add(1).ok_or(Error::Damaged)?;
+        Ok(id)
+    }
+
+    /// A fresh initialization vector for AES, noting when there is none.
+    fn iv(&self) -> [u8; 16] {
+        let mut iv = [0; 16];
+        if getrandom::fill(&mut iv).is_err() {
+            self.no_random.set(true);
+        }
+        iv
     }
 
     /// A string of object `id`, encrypted when the base is.
-    fn string(&self, id: ObjectIdentifier, bytes: &[u8]) -> String {
+    fn string(&self, id: ObjectIdentifier, bytes: &[u8]) -> Vec<u8> {
         match &self.crypt {
-            Some(crypt) => hex(&crypt.encrypt_string(id, bytes, iv())),
-            None => string(bytes),
+            Some(crypt) => hex(&crypt.encrypt_string(id, bytes, self.iv())),
+            None => string(bytes).into_bytes(),
         }
     }
 
     /// A value copied from the base into object `id`. Its strings are written
     /// again: in an encrypted base they were encrypted for the object they
-    /// came from, or not at all inside an object stream.
+    /// came from, or not at all inside an object stream. Everything else is
+    /// copied byte for byte.
     fn copy(
         &self,
         id: ObjectIdentifier,
         raw: &[u8],
         value: Option<&MaybeRef<Object<'_>>>,
-    ) -> String {
-        match value {
+    ) -> Result<Vec<u8>, Error> {
+        Ok(match value {
             Some(MaybeRef::NotRef(Object::String(s))) => self.string(id, s.as_bytes()),
             Some(MaybeRef::NotRef(Object::Dict(d))) => {
-                let mut out = String::from("<<");
-                self.entries(&mut out, id, d, |_| true);
-                out.push_str(">>");
+                let mut out = b"<<".to_vec();
+                self.entries(&mut out, id, d, |_| true)?;
+                out.extend_from_slice(b">>");
                 out
             }
             Some(MaybeRef::NotRef(Object::Array(a))) => {
-                let items: Vec<_> = array_items(raw)
-                    .into_iter()
-                    .zip(a.raw_iter())
-                    .map(|(raw, value)| self.copy(id, raw, Some(&value)))
-                    .collect();
-                format!("[{}]", items.join(" "))
+                let raws = array_items(raw).ok_or(Error::Damaged)?;
+                let values: Vec<_> = a.raw_iter().collect();
+                if raws.len() != values.len() {
+                    return Err(Error::Damaged);
+                }
+                let mut out = b"[".to_vec();
+                for (i, (raw, value)) in raws.into_iter().zip(&values).enumerate() {
+                    if i > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend(self.copy(id, raw, Some(value))?);
+                }
+                out.push(b']');
+                out
             }
-            _ => String::from_utf8_lossy(raw).into_owned(),
-        }
+            _ => raw.to_vec(),
+        })
     }
 
     /// Copy the entries of `dict` that `keep` accepts into object `id`, one
     /// per line.
     fn entries(
         &self,
-        out: &mut String,
+        out: &mut Vec<u8>,
         id: ObjectIdentifier,
         dict: &Dict<'_>,
         keep: impl Fn(&[u8]) -> bool,
-    ) {
-        for e in dict_entries(dict.data()) {
+    ) -> Result<(), Error> {
+        for e in dict_entries(dict.data()).ok_or(Error::Damaged)? {
             if keep(&e.key) {
-                out.push_str(&String::from_utf8_lossy(e.raw_key));
-                out.push(' ');
-                out.push_str(&self.copy(id, e.value, dict.get_raw::<Object<'_>>(&e.key).as_ref()));
-                out.push('\n');
+                out.extend_from_slice(e.raw_key);
+                out.push(b' ');
+                out.extend(self.copy(id, e.value, dict.get_raw::<Object<'_>>(&e.key).as_ref())?);
+                out.push(b'\n');
             }
         }
+        Ok(())
     }
 
     /// Write an annotation dictionary over the entries of `original` the
@@ -224,13 +302,13 @@ impl Update {
         page: ObjectIdentifier,
         popup: Option<ObjectIdentifier>,
         original: Option<&Dict<'_>>,
-    ) {
-        let ap = self.alloc();
+    ) -> Result<(), Error> {
+        let ap = self.alloc()?;
         self.appearance(ap, &appearance::draw(a));
 
-        let mut d = String::from("<<\n");
+        let mut d = b"<<\n".to_vec();
         if let Some(original) = original {
-            self.entries(&mut d, id, original, |key| !MODELLED.contains(&key));
+            self.entries(&mut d, id, original, |key| !MODELLED.contains(&key))?;
         }
         let r = appearance::rect(a);
         let [cr, cg, cb] = a.color.map(|v| num(f64::from(v.clamp(0.0, 1.0))));
@@ -243,46 +321,51 @@ impl Update {
             a.flags,
         );
         if let Some(name) = &a.name {
-            let _ = writeln!(d, "/NM {}", self.string(id, &text_bytes(name)));
+            d.extend_from_slice(b"/NM ");
+            d.extend(self.string(id, &text_bytes(name)));
+            d.push(b'\n');
         }
         if let Some(m) = self.modified {
-            let _ = writeln!(d, "/M {}", self.string(id, date(m).as_bytes()));
+            d.extend_from_slice(b"/M ");
+            d.extend(self.string(id, date(m).as_bytes()));
+            d.push(b'\n');
         }
         let _ = writeln!(d, "/AP << /N {} >>", reference_str(ap));
         if a.kind.is_markup() {
-            d.push_str("/QuadPoints [");
+            d.extend_from_slice(b"/QuadPoints [");
             for (i, p) in a.quads.iter().flatten().enumerate() {
                 if i > 0 {
-                    d.push(' ');
+                    d.push(b' ');
                 }
                 let _ = write!(d, "{} {}", num(p.x), num(p.y));
             }
-            d.push_str("]\n");
+            d.extend_from_slice(b"]\n");
         }
         if a.kind == Kind::Ink {
-            d.push_str("/InkList [");
+            d.extend_from_slice(b"/InkList [");
             for stroke in &a.ink {
-                d.push('[');
                 let points: Vec<_> = stroke
                     .iter()
                     .map(|p| format!("{} {}", num(p.x), num(p.y)))
                     .collect();
-                d.push_str(&points.join(" "));
-                d.push(']');
+                let _ = write!(d, "[{}]", points.join(" "));
             }
             let _ = writeln!(d, "] /BS << /W {} >>", num(f64::from(a.width)));
         }
         if a.kind == Kind::Text || !a.contents.is_empty() {
-            let _ = writeln!(d, "/Contents {}", self.string(id, &text_bytes(&a.contents)));
+            d.extend_from_slice(b"/Contents ");
+            d.extend(self.string(id, &text_bytes(&a.contents)));
+            d.push(b'\n');
         }
         if a.kind == Kind::Text && popup.is_some() {
-            d.push_str("/Name /Note /Open false\n");
+            d.extend_from_slice(b"/Name /Note /Open false\n");
         }
         if let Some(popup) = popup {
             let _ = writeln!(d, "/Popup {}", reference_str(popup));
         }
-        d.push_str(">>");
-        self.objects.insert(id, d.into_bytes());
+        d.extend_from_slice(b">>");
+        self.objects.insert(id, d);
+        Ok(())
     }
 
     /// The pop-up that shows a note's text, to its right.
@@ -312,7 +395,7 @@ impl Update {
             "<< >>"
         };
         let content = match &self.crypt {
-            Some(crypt) => crypt.encrypt_stream(id, ap.content.as_bytes(), iv()),
+            Some(crypt) => crypt.encrypt_stream(id, ap.content.as_bytes(), self.iv()),
             None => ap.content.clone().into_bytes(),
         };
         let mut d = format!(
@@ -326,56 +409,56 @@ impl Update {
         self.objects.insert(id, d);
     }
 
-    /// Write the page's new `/Annots`: over its indirect array, or as a new
-    /// array the rewritten page points to.
+    /// Give the page an `/Annots` array of its own and rewrite the page to
+    /// point at it. The array it had may be shared with other pages, so it is
+    /// never written over.
     fn annots(&mut self, page: &Page<'_>, annots: &PageAnnots<'_>) -> Result<(), Error> {
-        let raw = page.raw();
-        let indirect = raw
-            .get_ref("Annots")
-            .filter(|_| annots.array.is_some())
-            .map(ObjectIdentifier::from);
-        let array_id = indirect.unwrap_or_else(|| self.alloc());
-
+        let array_id = self.alloc()?;
         // A direct entry is found in the base by its bytes.
-        let direct: Vec<_> = annots.array.as_ref().map_or_else(Vec::new, |a| {
-            array_items(a.data())
-                .into_iter()
-                .zip(a.raw_iter())
-                .collect()
-        });
-        let items: Vec<_> = annots
-            .items
-            .iter()
-            .map(|(bytes, id)| match id {
-                Some(_) => String::from_utf8_lossy(bytes).into_owned(),
+        let direct: Vec<_> = match &annots.array {
+            Some(a) => {
+                let raws = array_items(a.data()).ok_or(Error::Damaged)?;
+                raws.into_iter().zip(a.raw_iter()).collect()
+            }
+            None => Vec::new(),
+        };
+        let mut array = b"[".to_vec();
+        for (i, (bytes, id)) in annots.items.iter().enumerate() {
+            if i > 0 {
+                array.push(b' ');
+            }
+            match id {
+                Some(_) => array.extend_from_slice(bytes),
                 None => {
                     let value = direct.iter().find(|(r, _)| *r == bytes.as_slice());
-                    self.copy(array_id, bytes, value.map(|(_, v)| v))
+                    array.extend(self.copy(array_id, bytes, value.map(|(_, v)| v))?);
                 }
-            })
-            .collect();
-        self.objects
-            .insert(array_id, format!("[{}]", items.join(" ")).into_bytes());
-        if indirect.is_some() {
-            return Ok(());
+            }
         }
+        array.push(b']');
+        self.objects.insert(array_id, array);
 
-        let page_id = raw.obj_id().ok_or(Error::Damaged)?;
-        let mut d = String::from("<<\n");
-        self.entries(&mut d, page_id, raw, |key| key != b"Annots");
+        let mut d = b"<<\n".to_vec();
+        self.entries(&mut d, annots.id, page.raw(), |key| key != b"Annots")?;
         let _ = write!(d, "/Annots {}\n>>", reference_str(array_id));
-        self.objects.insert(page_id, d.into_bytes());
+        self.objects.insert(annots.id, d);
         Ok(())
     }
 
     /// Serialize the objects and a cross-reference section matching the base.
-    fn finish(mut self, tail: &Tail, offset: usize) -> Vec<u8> {
-        let xref_stream = tail.is_stream.then(|| self.alloc());
+    fn finish(mut self, tail: &Tail, offset: usize) -> Result<Vec<u8>, Error> {
+        let xref_stream = match tail.is_stream {
+            true => Some(self.alloc()?),
+            false => None,
+        };
+        if self.no_random.get() {
+            return Err(Error::NoRandom);
+        }
         let mut out = b"\n".to_vec();
         let mut offsets: Vec<(ObjectIdentifier, usize)> = Vec::new();
         for (id, body) in &self.objects {
             offsets.push((*id, offset + out.len()));
-            out.extend_from_slice(format!("{} {} obj\n", id.obj_number, id.gen_number).as_bytes());
+            let _ = writeln!(out, "{} {} obj", id.obj_number, id.gen_number);
             out.extend_from_slice(body);
             out.extend_from_slice(b"\nendobj\n");
         }
@@ -383,22 +466,24 @@ impl Update {
         if let Some(id) = xref_stream {
             offsets.push((id, xref_at));
         }
-        let size = offsets
-            .iter()
-            .map(|(id, _)| id.obj_number + 1)
-            .max()
-            .unwrap_or(0)
-            .max(tail.size);
+        // Every object written is below `next`.
+        let size = self.next.max(tail.size);
 
-        let mut trailer = format!("/Size {size} /Root {}", String::from_utf8_lossy(&tail.root));
+        // The trailer's values are copied as raw bytes: a literal /ID can hold
+        // any byte, and encryption keys are derived from it.
+        let mut trailer = format!("/Size {size} /Root ").into_bytes();
+        trailer.extend_from_slice(&tail.root);
         if let Some(info) = &tail.info {
-            let _ = write!(trailer, " /Info {}", String::from_utf8_lossy(info));
+            trailer.extend_from_slice(b" /Info ");
+            trailer.extend_from_slice(info);
         }
         if let Some(id) = &tail.id {
-            let _ = write!(trailer, " /ID {}", String::from_utf8_lossy(id));
+            trailer.extend_from_slice(b" /ID ");
+            trailer.extend_from_slice(id);
         }
         if let Some(encrypt) = &tail.encrypt {
-            let _ = write!(trailer, " /Encrypt {}", String::from_utf8_lossy(encrypt));
+            trailer.extend_from_slice(b" /Encrypt ");
+            trailer.extend_from_slice(encrypt);
         }
         let _ = write!(trailer, " /Prev {}", tail.startxref);
 
@@ -415,31 +500,31 @@ impl Update {
                 .iter()
                 .map(|(first, n)| format!("{first} {n}"))
                 .collect();
-            out.extend_from_slice(
-                format!(
-                    "{} 0 obj\n<< /Type /XRef {trailer} /Index [{}] /W [1 {width} 2] /Length {} >>\nstream\n",
-                    id.obj_number,
-                    index.join(" "),
-                    data.len()
-                )
-                .as_bytes(),
+            let _ = write!(out, "{} 0 obj\n<< /Type /XRef ", id.obj_number);
+            out.extend_from_slice(&trailer);
+            let _ = write!(
+                out,
+                " /Index [{}] /W [1 {width} 2] /Length {} >>\nstream\n",
+                index.join(" "),
+                data.len()
             );
             out.extend_from_slice(&data);
             out.extend_from_slice(b"\nendstream\nendobj\n");
         } else {
-            let mut x = String::from("xref\n");
+            out.extend_from_slice(b"xref\n");
             let mut entries = offsets.iter();
             for (first, n) in &sections {
-                let _ = writeln!(x, "{first} {n}");
+                let _ = writeln!(out, "{first} {n}");
                 for (id, at) in entries.by_ref().take(*n) {
-                    let _ = write!(x, "{at:010} {:05} n\r\n", id.gen_number);
+                    let _ = write!(out, "{at:010} {:05} n\r\n", id.gen_number);
                 }
             }
-            let _ = write!(x, "trailer\n<< {trailer} >>\n");
-            out.extend_from_slice(x.as_bytes());
+            out.extend_from_slice(b"trailer\n<< ");
+            out.extend_from_slice(&trailer);
+            out.extend_from_slice(b" >>\n");
         }
-        out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
-        out
+        let _ = write!(out, "startxref\n{xref_at}\n%%EOF\n");
+        Ok(out)
     }
 }
 
@@ -455,20 +540,12 @@ fn subsections(offsets: &[(ObjectIdentifier, usize)]) -> Vec<(u32, usize)> {
     out
 }
 
-/// A fresh initialization vector for AES.
-fn iv() -> [u8; 16] {
-    let mut iv = [0; 16];
-    // Without a random source the vector stays zero, which still decrypts.
-    let _ = getrandom::fill(&mut iv);
-    iv
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::from("<");
+fn hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out = b"<".to_vec();
     for b in bytes {
         let _ = write!(out, "{b:02X}");
     }
-    out.push('>');
+    out.push(b'>');
     out
 }
 

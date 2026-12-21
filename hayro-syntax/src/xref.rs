@@ -395,6 +395,23 @@ impl XRef {
         self.trailer_data().root_ref
     }
 
+    /// Whether the cross-reference data had to be rebuilt by scanning the
+    /// file, because the file's own was missing or broken.
+    pub fn is_repaired(&self) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.map.get().repaired,
+        }
+    }
+
+    /// The highest object number the cross-reference data indexes.
+    pub fn highest_object_number(&self) -> Option<u32> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.map.get().xref_map.keys().map(|id| id.obj_number).max(),
+        }
+    }
+
     /// Whether the PDF has optional content groups.
     pub fn has_optional_content_groups(&self) -> bool {
         match &self.0 {

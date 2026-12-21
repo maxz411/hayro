@@ -24,6 +24,11 @@ pub(crate) struct Tail {
 }
 
 pub(crate) fn read(pdf: &Pdf) -> Result<Tail, Error> {
+    // A file hayro rebuilt by scanning has cross-references an update can't
+    // chain onto.
+    if pdf.xref().is_repaired() {
+        return Err(Error::Damaged);
+    }
     let data = pdf.data().as_ref();
     let startxref = last_startxref(data).ok_or(Error::Damaged)?;
     let mut r = Reader::new(data);
@@ -56,7 +61,7 @@ pub(crate) fn read(pdf: &Pdf) -> Result<Tail, Error> {
         encrypt: None,
     };
     let mut is_xref_type = false;
-    for entry in dict_entries(trailer.data()) {
+    for entry in dict_entries(trailer.data()).ok_or(Error::Damaged)? {
         match entry.key.as_slice() {
             b"Encrypt" => tail.encrypt = Some(entry.value.to_vec()),
             b"Size" => tail.size = trailer.get::<u32>("Size").ok_or(Error::Damaged)?,

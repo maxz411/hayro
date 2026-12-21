@@ -206,15 +206,15 @@ pub enum Edit {
     },
 }
 
-/// Whether `pdf` can take a layer: an update needs its trailer, so a file
-/// only opened by repair can't.
+/// Whether `pdf` can take a layer: an update needs its trailer and
+/// cross-references, so a file `hayro` had to repair can't.
 ///
 /// An encrypted file takes a layer like any other, encrypted the way its
 /// `/Encrypt` prescribes. Whether its permissions allow annotating
 /// ([`Encryption::permissions`](hayro_syntax::Encryption::permissions)) is
 /// for the caller to honour.
 pub fn check(pdf: &Pdf) -> Result<(), Error> {
-    tail::read(pdf).map(|_| ())
+    write::check(pdf)
 }
 
 /// A list of annotation edits over a PDF that is never modified.
@@ -273,6 +273,8 @@ pub enum Error {
     },
     /// The update offset lies inside the base file.
     OffsetInsideBase,
+    /// There was no random source for the initialization vectors AES needs.
+    NoRandom,
 }
 
 impl core::fmt::Display for Error {
@@ -287,6 +289,7 @@ impl core::fmt::Display for Error {
                 object.obj_number, object.gen_number
             ),
             Self::OffsetInsideBase => write!(f, "the update offset lies inside the base file"),
+            Self::NoRandom => write!(f, "no random source for the encryption"),
         }
     }
 }

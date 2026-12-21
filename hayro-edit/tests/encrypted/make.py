@@ -1,4 +1,4 @@
-import pikepdf, sys
+import pikepdf, re, sys
 # Run with `uv run --with pikepdf python make.py .` from this folder.
 out = sys.argv[1]
 def base():
@@ -37,3 +37,12 @@ with pikepdf.open(f"{out}/plain.pdf") as pdf:
              object_stream_mode=pikepdf.ObjectStreamMode.generate, static_id=True)
 with pikepdf.open(f"{out}/plain.pdf") as pdf:
     pdf.save(f"{out}/no_annotating.pdf", encryption=pikepdf.Encryption(owner="owner", user="", R=6, allow=P(modify_annotation=False)), static_id=True)
+
+# The same file with its /ID written as literal strings of raw bytes, which
+# readers must keep byte for byte: the key is derived from them.
+data = open(f"{out}/rc4_128.pdf", "rb").read()
+at = data.rindex(b"trailer")
+hexes = re.findall(rb"<([0-9A-Fa-f]+)>", data[at:data.index(b">>", data.index(b"/ID", at))])
+literal = b"[" + b"".join(b"(" + bytes.fromhex(h.decode()).replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)").replace(b"\r", b"\\r").replace(b"\n", b"\\n") + b")" for h in hexes[:2]) + b"]"
+tail = re.sub(rb"/ID\s*\[[^\]]*\]", lambda m: b"/ID " + literal, data[at:], count=1)
+open(f"{out}/rc4_128_literal_id.pdf", "wb").write(data[:at] + tail)
