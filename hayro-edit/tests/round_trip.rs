@@ -393,3 +393,17 @@ fn check_xref_offsets(file: &[u8]) {
         }
     }
 }
+
+#[test]
+fn markup_without_quads_reads_one_from_its_rect() {
+    let quads = b" /QuadPoints [20 140 100 140 20 120 100 120]";
+    let mut bytes = base(false, Annots::Direct);
+    let at = bytes.windows(quads.len()).position(|w| w == quads).unwrap();
+    // Blank it in place so the cross-reference offsets still hold.
+    bytes[at..at + quads.len()].fill(b' ');
+    let found = found(&Pdf::new(bytes).unwrap());
+    assert_eq!(
+        found[0].annotation.quads,
+        [[pt(20., 140.), pt(100., 140.), pt(20., 120.), pt(100., 120.)]]
+    );
+}

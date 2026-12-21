@@ -140,13 +140,8 @@ pub(crate) fn distance(a: &Annotation, p: Point) -> f64 {
         Kind::Highlight => a
             .quads
             .iter()
-            .map(|&[tl, tr, bl, br]| {
-                let mut quad = BezPath::new();
-                quad.move_to(tl);
-                quad.line_to(tr);
-                quad.line_to(br);
-                quad.line_to(bl);
-                quad.close_path();
+            .map(|q| {
+                let quad = outline(q);
                 if quad.contains(p) {
                     0.0
                 } else {
@@ -169,6 +164,29 @@ pub(crate) fn distance(a: &Annotation, p: Point) -> f64 {
             .fold(f64::INFINITY, f64::min),
     };
     d.max(0.0)
+}
+
+/// Whether `p` (user space) is inside the area `a` marks: a markup
+/// annotation's quads or a note's rectangle. Ink marks no area.
+pub(crate) fn contains(a: &Annotation, p: Point) -> bool {
+    match a.kind {
+        Kind::Text => a.rect.abs().contains(p),
+        Kind::Highlight | Kind::Underline | Kind::StrikeOut => {
+            a.quads.iter().any(|q| outline(q).contains(p))
+        }
+        Kind::Ink => false,
+    }
+}
+
+/// A quad as a closed path around its edges.
+fn outline(&[tl, tr, bl, br]: &[Point; 4]) -> BezPath {
+    let mut quad = BezPath::new();
+    quad.move_to(tl);
+    quad.line_to(tr);
+    quad.line_to(br);
+    quad.line_to(bl);
+    quad.close_path();
+    quad
 }
 
 fn to_path(path: &BezPath, p: Point) -> f64 {

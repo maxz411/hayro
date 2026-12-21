@@ -142,6 +142,13 @@ impl Annotation {
     pub fn distance(&self, point: Point) -> f64 {
         appearance::distance(self, point)
     }
+
+    /// Whether `point` (user space) is inside the area this annotation
+    /// marks: within a markup annotation's quads, such as the words an
+    /// underline marks, or a note's rectangle. Ink marks no area.
+    pub fn contains(&self, point: Point) -> bool {
+        appearance::contains(self, point)
+    }
 }
 
 /// Annotation flag bits (`/F`).

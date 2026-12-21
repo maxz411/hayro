@@ -57,7 +57,7 @@ pub(crate) fn read(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
         [x0, y0, x1, y1] => Rect::new(*x0, *y0, *x1, *y1).abs(),
         _ => Rect::ZERO,
     };
-    let quads = numbers("QuadPoints")
+    let mut quads: Vec<[Point; 4]> = numbers("QuadPoints")
         .as_chunks::<8>()
         .0
         .iter()
@@ -70,6 +70,15 @@ pub(crate) fn read(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
             ])
         })
         .collect();
+    // QuadPoints are required, but readers fall back to the rectangle.
+    if kind.is_markup() && quads.is_empty() && !rect.is_zero_area() {
+        quads.push([
+            Point::new(rect.x0, rect.y1),
+            Point::new(rect.x1, rect.y1),
+            Point::new(rect.x0, rect.y0),
+            Point::new(rect.x1, rect.y0),
+        ]);
+    }
     let ink = dict
         .get::<Array<'_>>("InkList")
         .map(|list| {

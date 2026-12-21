@@ -75,3 +75,24 @@ fn note_is_zero_inside_its_rect() {
         f64::INFINITY
     );
 }
+
+#[test]
+fn contains_is_the_marked_area() {
+    for kind in [Kind::Highlight, Kind::Underline, Kind::StrikeOut] {
+        let a = markup(kind);
+        // Inside the quad but well away from an underline's line.
+        assert!(a.contains(pt(50., 18.)), "{kind:?}");
+        assert!(!a.contains(pt(50., 21.)), "{kind:?}");
+    }
+    let note = Annotation {
+        rect: Rect::new(10., 10., 30., 30.),
+        ..Annotation::new(Kind::Text, [1., 1., 0.])
+    };
+    assert!(note.contains(pt(20., 20.)) && !note.contains(pt(31., 20.)));
+    let ink = Annotation {
+        ink: vec![vec![pt(0., 0.), pt(100., 0.)]],
+        width: 4.,
+        ..Annotation::new(Kind::Ink, [0., 0., 1.])
+    };
+    assert!(!ink.contains(pt(50., 0.)));
+}
