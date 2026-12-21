@@ -234,6 +234,9 @@ fn decode_tile<'a, 'b>(
     if header.component_infos.len() >= 2 && sample_count >= 131_072 {
         use rayon::prelude::*;
 
+        // Parallel component + code-block decoding may transiently hold up to
+        // about twice the image's coefficient planes (per-component `coeffs`
+        // planes alongside collected code-block outputs before scatter).
         let storage_ref: &DecompositionStorage<'a> = storage;
         return channel_data
             .par_iter_mut()
@@ -616,6 +619,9 @@ fn decode_component_tile_bit_planes_into<'a>(
             let roi_shift = component_info.roi_shift;
             let style = &component_info.coding_style.parameters.code_block_style;
 
+            // Parallel code-block collection transiently holds decoded block
+            // planes before scattering them into `coeffs` (up to ~2x the
+            // tile's coefficient planes across parallel component + block decode).
             let decoded_blocks = jobs
                 .par_iter()
                 .map_init(

@@ -246,97 +246,33 @@ impl<'a> Page<'a> {
 
     /// Return the decoded content stream of the page.
     pub fn page_stream(&self) -> Option<&[u8]> {
-        if let Some(cached) = self.page_streams.get() {
-            return cached.as_deref();
-        }
+        self.page_streams
+            .get_or_init(|| {
+                let convert_single = |s: Stream<'_>| {
+                    let data = s.decoded_data().ok()?;
+                    Some(data.into_owned())
+                };
 
-        let convert_single = |s: Stream<'_>| {
-            let data = s.decoded_data().ok()?;
-            Some(data.into_owned())
-        };
+                if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
+                    convert_single(stream)
+                } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
+                    let mut collected = Vec::new();
 
-        // Decode outside `OnceLock` so rayon workers running parallel stream
-        // decompression cannot deadlock on re-entrant access to this page.
-        let decoded = if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
-            convert_single(stream)
-        } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
-            let mut collected = Vec::new();
-
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            {
-                const MAX_BATCH_STREAMS: usize = 8;
-                const MAX_BATCH_RAW_BYTES: usize = 4 * 1024 * 1024;
-
-                let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
-                let total_raw: usize = stream_objs.iter().map(|s| s.raw_data().len()).sum();
-
-                if stream_objs.len() >= 2 && total_raw >= 65_536 {
-                    use rayon::prelude::*;
-
-                    let mut idx = 0;
-                    while idx < stream_objs.len() {
-                        let start = idx;
-                        let mut batch_raw = 0_usize;
-                        while idx < stream_objs.len() && idx - start < MAX_BATCH_STREAMS {
-                            let raw_len = stream_objs[idx].raw_data().len();
-                            if idx > start && batch_raw.saturating_add(raw_len) > MAX_BATCH_RAW_BYTES
-                            {
-                                break;
-                            }
-                            batch_raw = batch_raw.saturating_add(raw_len);
-                            idx += 1;
-                        }
-
-                        let batch = &stream_objs[start..idx];
-                        if batch.len() == 1 {
-                            if let Ok(data) = batch[0].decoded_data() {
-                                collected.extend_from_slice(&data);
-                                collected.push(b' ');
-                            }
-                        } else {
-                            let decoded_batch: Vec<Vec<u8>> = batch
-                                .par_iter()
-                                .filter_map(|s| {
-                                    s.decoded_data().ok().map(alloc::borrow::Cow::into_owned)
-                                })
-                                .collect();
-                            let batch_len: usize = decoded_batch.iter().map(|s| s.len() + 1).sum();
-                            collected.reserve(batch_len);
-                            for stream in decoded_batch {
-                                collected.extend_from_slice(&stream);
-                                // Streams must have at least one whitespace in-between.
-                                collected.push(b' ');
-                            }
-                        }
-                    }
-                } else {
-                    for stream in stream_objs {
+                    for stream in array.filter_iter::<Stream<'_>>() {
                         if let Ok(data) = stream.decoded_data() {
                             collected.extend_from_slice(&data);
                             // Streams must have at least one whitespace in-between.
                             collected.push(b' ');
                         }
                     }
+
+                    Some(collected)
+                } else {
+                    None
                 }
-            }
-
-            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-            for stream in array.filter_iter::<Stream<'_>>() {
-                if let Ok(data) = stream.decoded_data() {
-                    collected.extend_from_slice(&data);
-                    // Streams must have at least one whitespace in-between.
-                    collected.push(b' ');
-                }
-            }
-
-            Some(collected)
-        } else {
-            None
-        }
-        .map(Vec::into_boxed_slice);
-
-        let _ = self.page_streams.set(decoded);
-        self.page_streams.get().and_then(Option::as_deref)
+                .map(Vec::into_boxed_slice)
+            })
+            .as_deref()
     }
 
     /// Get the resources of the page.

@@ -200,7 +200,7 @@ impl<'a> ImageXObject<'a> {
             Image::Raster(RasterImage {
                 xobject: self.clone(),
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-                predecoded: std::cell::RefCell::new(predecoded),
+                predecoded: std::sync::Mutex::new(predecoded),
             })
         };
 

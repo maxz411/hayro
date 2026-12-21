@@ -25,7 +25,9 @@ struct ImageCacheKey {
     stream_key: u128,
     width: u32,
     height: u32,
-    needs_resize: bool,
+    // Present iff `needs_resize_hint`; carries the exact decode hint so draws on
+    // opposite sides of reduced-decode cutoffs (e.g. JPEG 3x/6x) cannot alias.
+    decode_hint: Option<(u32, u32)>,
     in_type3_glyph: bool,
     force_interpolate: bool,
     stencil_rgb: Option<[u8; 3]>,
@@ -703,6 +705,7 @@ impl Renderer<'_> {
         let target_width = (x.length() * orig_w as f64).ceil() as u32;
         let target_height = (y.length() * orig_h as f64).ceil() as u32;
         let needs_resize_hint = x_scale < 1.0 || y_scale < 1.0;
+        let decode_hint = needs_resize_hint.then_some((target_width, target_height));
         let key_w = if needs_resize_hint {
             (orig_w as f32 * x_scale)
                 .ceil()
@@ -728,7 +731,7 @@ impl Renderer<'_> {
                         stream_key: s.cache_key(),
                         width: key_w,
                         height: key_h,
-                        needs_resize: needs_resize_hint,
+                        decode_hint,
                         in_type3_glyph: self.in_type3_glyph,
                         force_interpolate: self.global.force_image_interpolation,
                         stencil_rgb: Some([color[0], color[1], color[2]]),
@@ -810,7 +813,7 @@ impl Renderer<'_> {
                                         stream_key: s.cache_key(),
                                         width: key_w,
                                         height: key_h,
-                                        needs_resize: needs_resize_hint,
+                                        decode_hint,
                                         in_type3_glyph: self.in_type3_glyph,
                                         force_interpolate: self.global.force_image_interpolation,
                                         stencil_rgb: Some([color[0], color[1], color[2]]),
@@ -941,7 +944,7 @@ impl Renderer<'_> {
                     stream_key: r.cache_key(),
                     width: key_w,
                     height: key_h,
-                    needs_resize: needs_resize_hint,
+                    decode_hint,
                     in_type3_glyph: self.in_type3_glyph,
                     force_interpolate: self.global.force_image_interpolation,
                     stencil_rgb: None,

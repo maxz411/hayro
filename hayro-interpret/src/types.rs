@@ -74,8 +74,13 @@ pub struct RasterImage<'a> {
     pub(crate) xobject: ImageXObject<'a>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(crate) predecoded:
-        std::cell::RefCell<Option<((u32, u32), crate::x_object::DecodedImage)>>,
+        std::sync::Mutex<Option<((u32, u32), crate::x_object::DecodedImage)>>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RasterImage<'_>>();
+};
 
 impl RasterImage<'_> {
     /// Run `func` with the decoded RGB and alpha data, optionally hinting at the desired resolution.
@@ -88,7 +93,8 @@ impl RasterImage<'_> {
         {
             let predecoded = target_dimension.and_then(|td| {
                 self.predecoded
-                    .borrow_mut()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .take_if(|(dim, _)| *dim == td)
                     .map(|(_, d)| d)
             });
@@ -114,7 +120,8 @@ impl RasterImage<'_> {
             let predecoded = if source_crop.is_none() {
                 target_dimension.and_then(|td| {
                     self.predecoded
-                        .borrow_mut()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
                         .take_if(|(dim, _)| *dim == td)
                         .map(|(_, d)| d)
                 })

@@ -184,6 +184,8 @@ fn predecode_page_images<'a>(
     use std::ops::Deref;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // Budget counts retained decoded pixel bytes; transient decoder workspace during
+    // decode is not counted, and retained buffers are shrunk to fit below.
     const MAX_PREDECODE_BYTES: u64 = 64 * 1024 * 1024;
 
     if !context.ocg_state.is_visible() || resources.x_objects.len() < 2 {
@@ -352,9 +354,16 @@ fn predecode_page_images<'a>(
             img.warning_sink = Arc::new(move |_| {
                 warned_flag.store(true, Ordering::Relaxed);
             });
-            let dec = img.decoded_image(Some(td))?;
+            let mut dec = img.decoded_image(Some(td))?;
             if warned.load(Ordering::Relaxed) {
                 return None;
+            }
+            match &mut dec.image {
+                crate::ImageData::Rgb(rgb) => rgb.data.shrink_to_fit(),
+                crate::ImageData::Luma(luma) => luma.data.shrink_to_fit(),
+            }
+            if let Some(alpha) = &mut dec.alpha {
+                alpha.data.shrink_to_fit();
             }
             Some(((cache_key, td), dec))
         })
