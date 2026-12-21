@@ -633,6 +633,7 @@ dependencies = [
  "hayro",
  "hayro-syntax",
  "kurbo",
+ "rayon",
 ]
 
 [[package]]

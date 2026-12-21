@@ -22,6 +22,7 @@ use kurbo::{Affine, Point, Shape};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub(crate) mod path;
 pub(crate) mod stack;
@@ -48,6 +49,8 @@ pub struct InterpreterSettings {
     pub warning_sink: WarningSinkFn,
     /// Which parts of a page should be rendered.
     pub render_content: RenderContent,
+    /// Optional cancellation flag checked during interpretation and rendering.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for InterpreterSettings {
@@ -66,6 +69,7 @@ impl Default for InterpreterSettings {
             cmap_resolver: Arc::new(|_| None),
             warning_sink: Arc::new(|_| {}),
             render_content: RenderContent::all(),
+            cancel: None,
         }
     }
 }
@@ -102,22 +106,32 @@ pub fn interpret_page<'a>(
     let resources = page.resources();
     let render_content = context.settings.render_content;
 
+    if context.is_cancelled() {
+        return;
+    }
+
     if render_content.contains(RenderContent::PAGE) {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        if device.predecode_images() {
+        if device.predecode_images() && !context.is_cancelled() {
             predecode_page_images(page, resources, context);
         }
 
-        interpret(page.typed_operations(), resources, context, device);
+        if !context.is_cancelled() {
+            interpret(page.typed_operations(), resources, context, device);
+        }
 
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         context.predecoded_images.clear();
     }
 
     if render_content.contains(RenderContent::ANNOTATIONS)
+        && !context.is_cancelled()
         && let Some(annot_arr) = page.raw().get::<Array<'_>>(ANNOTS)
     {
         for annot in annot_arr.filter_iter::<Dict<'_>>() {
+            if context.is_cancelled() {
+                break;
+            }
             interpret_annotation(&annot, resources, context, device);
         }
     }
@@ -348,13 +362,17 @@ fn predecode_page_images<'a>(
         }
     }
 
-    if jobs.len() < 2 || total_pixels < 131_072 {
+    if jobs.len() < 2 || total_pixels < 131_072 || context.is_cancelled() {
         return;
     }
 
+    let cancel = context.settings.cancel.as_deref();
     let decoded: Vec<_> = jobs
         .into_par_iter()
         .filter_map(|mut job| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
             // Stay silent in the prepass; if decoding emits any warning (for example on a
             // damaged main stream or mask), drop the predecoded entry so the draw path
             // runs once with the caller's warning sink.
@@ -474,7 +492,12 @@ pub fn interpret<'a>(
 
     context.save_state();
 
+    let mut op_count = 0_u32;
     while let Some(op) = ops.next() {
+        op_count = op_count.wrapping_add(1);
+        if op_count & 63 == 0 && context.is_cancelled() {
+            break;
+        }
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {

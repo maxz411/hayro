@@ -423,3 +423,107 @@ fn written_updates_verify_against_the_pdfs_the_caller_opened() {
     let wrong = Pdf::new([other.data().as_ref(), &update.bytes].concat()).unwrap();
     assert_eq!(update.expected.verify(&pdf, &wrong), Err(Error::Damaged));
 }
+
+#[test]
+fn incremental_open_matches_full_open_in_every_layout_and_edit_kind() {
+    for xref_stream in [false, true] {
+        for layout in [Annots::Absent, Annots::Direct, Annots::Indirect] {
+            let pdf = Pdf::new(base(xref_stream, layout)).unwrap();
+            let editable = hayro_edit::check(&pdf).unwrap();
+            let offset = pdf.data().as_ref().len() + 64;
+            let update = add_all(0).write(&pdf, &editable, offset, None).unwrap();
+
+            let incremental = Pdf::with_update(&pdf, update.bytes.clone(), offset).unwrap();
+            // Took the fast overlay path without copying base data.
+            assert_eq!(
+                incremental.data().as_ref().as_ptr(),
+                pdf.data().as_ref().as_ptr()
+            );
+            assert!(
+                incremental
+                    .xref()
+                    .overlay_rewritten_base_objects(pdf.xref(), pdf.data().as_ref().len())
+                    .is_some()
+            );
+
+            let mut combined = pdf.data().as_ref().to_vec();
+            combined.resize(offset, b' ');
+            combined.extend_from_slice(&update.bytes);
+            let full = Pdf::new(combined).unwrap();
+
+            assert_eq!(
+                update.expected.verify(&pdf, &incremental),
+                update.expected.verify(&pdf, &full)
+            );
+            assert_eq!(update.expected.verify(&pdf, &incremental), Ok(()));
+            assert_eq!(found(&incremental), found(&full));
+
+            // Also verify Replace and Remove edits when the base has an existing annotation.
+            if !matches!(layout, Annots::Absent) {
+                let existing = found(&pdf)[0].object;
+                let mut replacement = Annotation::new(Kind::Highlight, [0.2, 0.8, 0.3]);
+                replacement.quads =
+                    vec![[pt(10., 100.), pt(80., 100.), pt(10., 80.), pt(80., 80.)]];
+                for layer in [
+                    Layer {
+                        edits: vec![Edit::Replace {
+                            page: 0,
+                            object: existing,
+                            annotation: replacement,
+                        }],
+                    },
+                    Layer {
+                        edits: vec![Edit::Remove {
+                            page: 0,
+                            object: existing,
+                        }],
+                    },
+                ] {
+                    let upd = layer.write(&pdf, &editable, offset, None).unwrap();
+                    let inc = Pdf::with_update(&pdf, upd.bytes.clone(), offset).unwrap();
+                    let mut comb = pdf.data().as_ref().to_vec();
+                    comb.resize(offset, b' ');
+                    comb.extend_from_slice(&upd.bytes);
+                    let full = Pdf::new(comb).unwrap();
+                    assert_eq!(
+                        upd.expected.verify(&pdf, &inc),
+                        upd.expected.verify(&pdf, &full)
+                    );
+                    assert_eq!(upd.expected.verify(&pdf, &inc), Ok(()));
+                    assert_eq!(found(&inc), found(&full));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_open_matches_full_open_on_encrypted_pdf() {
+    let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
+    let pdf = Pdf::new(data).unwrap();
+    let editable = hayro_edit::check(&pdf).unwrap();
+    let offset = pdf.data().as_ref().len() + 16;
+    let update = add_all(0).write(&pdf, &editable, offset, None).unwrap();
+
+    let inc = Pdf::with_update(&pdf, update.bytes.clone(), offset).unwrap();
+    assert!(
+        inc.xref()
+            .overlay_rewritten_base_objects(pdf.xref(), pdf.data().as_ref().len())
+            .is_some()
+    );
+
+    let mut comb = pdf.data().as_ref().to_vec();
+    comb.resize(offset, b' ');
+    comb.extend_from_slice(&update.bytes);
+    let full = match pdf.encryption() {
+        Some(enc) => Pdf::new_with_encryption(comb, &enc).unwrap(),
+        None => Pdf::new(comb).unwrap(),
+    };
+
+    assert_eq!(
+        update.expected.verify(&pdf, &inc),
+        update.expected.verify(&pdf, &full)
+    );
+    assert_eq!(update.expected.verify(&pdf, &inc), Ok(()));
+    assert_eq!(found(&inc), found(&full));
+}

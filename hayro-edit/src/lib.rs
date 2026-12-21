@@ -333,11 +333,9 @@ impl Layer {
         if update.bytes.is_empty() {
             return Ok(update.bytes);
         }
-        let mut saved = Vec::with_capacity(offset + update.bytes.len());
-        saved.extend_from_slice(base.data().as_ref());
-        saved.resize(offset, b' ');
-        saved.extend_from_slice(&update.bytes);
-        update.expected.verify(base, &verify::open(base, saved)?)?;
+        let saved =
+            Pdf::with_update(base, update.bytes.clone(), offset).map_err(|_| Error::Damaged)?;
+        update.expected.verify(base, &saved)?;
         Ok(update.bytes)
     }
 

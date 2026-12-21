@@ -150,6 +150,12 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
 /// cross-reference data on both sides. An object number the base uses counts
 /// whatever generation the update gives it.
 fn rewritten(base: &Pdf, saved: &Pdf, base_len: usize) -> BTreeSet<ObjectIdentifier> {
+    if let Some(set) = saved
+        .xref()
+        .overlay_rewritten_base_objects(base.xref(), base_len)
+    {
+        return set;
+    }
     let old: HashSet<u32> = base
         .xref()
         .locations()

@@ -1,16 +1,11 @@
 //! Reading the pages of a PDF document.
 
 use crate::content::{TypedIter, UntypedIter};
-use crate::object::Array;
-use crate::object::Dict;
-use crate::object::Name;
-use crate::object::Rect;
-use crate::object::Stream;
 use crate::object::array::ArrayIter;
 use crate::object::dict::keys::*;
-use crate::object::{MaybeRef, Object};
+use crate::object::{Array, Dict, MaybeRef, Name, Object, Rect, Stream};
 use crate::reader::ReaderContext;
-use crate::sync::{FxHashSet, OnceLock};
+use crate::sync::{Arc, FxHashSet, OnceLock};
 use crate::transform::Transform;
 use crate::util::FloatExt;
 use crate::xref::XRef;
@@ -42,6 +37,7 @@ impl PagesContext<'_> {
 pub struct Pages<'a> {
     pages: Vec<Page<'a>>,
     xref: &'a XRef,
+    brute_force: bool,
 }
 
 impl<'a> Pages<'a> {
@@ -54,7 +50,11 @@ impl<'a> Pages<'a> {
         let pages_ctx = PagesContext::new();
         resolve_pages(pages_dict, &mut pages, pages_ctx, ctx)?;
 
-        Some(Self { pages, xref })
+        Some(Self {
+            pages,
+            xref,
+            brute_force: false,
+        })
     }
 
     pub(crate) fn new_brute_force(ctx: &ReaderContext<'a>, xref: &'a XRef) -> Option<Self> {
@@ -72,7 +72,11 @@ impl<'a> Pages<'a> {
             return None;
         }
 
-        Some(Self { pages, xref })
+        Some(Self {
+            pages,
+            xref,
+            brute_force: true,
+        })
     }
 
     /// Return the xref table (of the document the pages belong to).
@@ -185,7 +189,7 @@ pub struct Page<'a> {
     media_box: Rect,
     crop_box: Rect,
     rotation: Rotation,
-    page_streams: OnceLock<Option<Box<[u8]>>>,
+    page_streams: Arc<OnceLock<Option<Box<[u8]>>>>,
     resources: Resources<'a>,
     ctx: ReaderContext<'a>,
 }
@@ -231,10 +235,31 @@ impl<'a> Page<'a> {
             media_box,
             crop_box,
             rotation,
-            page_streams: OnceLock::new(),
+            page_streams: Arc::new(OnceLock::new()),
             resources,
             ctx: reader_ctx.clone(),
         })
+    }
+
+    /// Rebind an untouched page to a new overlay `XRef` that keeps the base data alive.
+    ///
+    /// # Safety
+    /// Every byte slice borrowed by `self.inner` and `self.resources` must remain valid for `'b`.
+    unsafe fn rebind_xref<'b>(&self, root_ctx: &ReaderContext<'b>) -> Page<'b> {
+        // SAFETY: caller guarantees backing data lives for `'b`.
+        let inner = unsafe { self.inner.rebind_xref(root_ctx, None) };
+        let reused = Some((self.inner.ctx(), inner.ctx()));
+        // SAFETY: caller guarantees backing data lives for `'b`.
+        let resources = unsafe { self.resources.rebind_xref(root_ctx, reused) };
+        Page {
+            inner,
+            media_box: self.media_box,
+            crop_box: self.crop_box,
+            rotation: self.rotation,
+            page_streams: Arc::clone(&self.page_streams),
+            resources,
+            ctx: root_ctx.clone(),
+        }
     }
 
     fn operations_impl(&self) -> Option<UntypedIter<'_>> {
@@ -462,6 +487,29 @@ impl<'a> Resources<'a> {
     pub fn get_shading(&self, name: &Name<'_>) -> Option<Object<'a>> {
         self.shadings.get(name)
     }
+
+    /// Rebind resource dictionaries to a new overlay `XRef`.
+    ///
+    /// # Safety
+    /// Every byte slice borrowed by the resource dictionaries must remain valid for `'b`.
+    unsafe fn rebind_xref<'b>(
+        &self,
+        root_ctx: &ReaderContext<'b>,
+        reused: Option<(&ReaderContext<'a>, &ReaderContext<'b>)>,
+    ) -> Resources<'b> {
+        // SAFETY: caller guarantees backing data lives for `'b`.
+        unsafe {
+            Resources {
+                ext_g_states: self.ext_g_states.rebind_xref(root_ctx, reused),
+                fonts: self.fonts.rebind_xref(root_ctx, reused),
+                properties: self.properties.rebind_xref(root_ctx, reused),
+                color_spaces: self.color_spaces.rebind_xref(root_ctx, reused),
+                x_objects: self.x_objects.rebind_xref(root_ctx, reused),
+                patterns: self.patterns.rebind_xref(root_ctx, reused),
+                shadings: self.shadings.rebind_xref(root_ctx, reused),
+            }
+        }
+    }
 }
 
 const POINTS_PER_INCH: f64 = 72.0;
@@ -476,9 +524,15 @@ pub const A4: Rect = Rect {
 };
 
 pub(crate) mod cached {
-    use crate::page::Pages;
+    use super::{Page, Pages};
+    use crate::object::dict::keys::{
+        ANNOTS, CONTENTS, CROP_BOX, MEDIA_BOX, PARENT, RESOURCES, TYPE,
+    };
+    use crate::object::{Array, Dict, MaybeRef, Name, ObjectIdentifier};
     use crate::reader::ReaderContext;
-    use crate::xref::XRef;
+    use crate::sync::FxHashSet;
+    use crate::xref::{XRef, same_dict_except};
+    use alloc::vec::Vec;
     use core::ops::Deref;
 
     // Keep in sync with the `sync` module.
@@ -512,6 +566,145 @@ pub(crate) mod cached {
                 .or_else(|| Pages::new_brute_force(&ctx, xref_reference))?;
 
             Some(Self { pages, _xref: xref })
+        }
+
+        pub(crate) fn new_incremental(base: &Self, xref: Arc<XRef>) -> Option<Self> {
+            if base.pages.brute_force || xref.is_repaired() {
+                return None;
+            }
+
+            // SAFETY: `xref` is owned by the returned `CachedPages` (dropped after `pages`),
+            // and its backing `Arc<Data>` is shared from `base._xref`, keeping all base slices
+            // alive for the lifetime of the returned `CachedPages`.
+            let xref_reference: &'static XRef = unsafe { core::mem::transmute(xref.deref()) };
+            let (delta_map, base_contains, base_highest_obj_num) = xref_reference.overlay_info()?;
+
+            let delta_obj_nums: FxHashSet<u32> = delta_map.keys().map(|id| id.obj_number).collect();
+            let touches_base = |id: ObjectIdentifier| {
+                base_contains(id) || base_highest_obj_num.is_some_and(|max| id.obj_number <= max)
+            };
+            let root_ctx = ReaderContext::new(xref_reference, false);
+
+            let mut pages = Vec::with_capacity(base.pages.pages.len());
+            let mut allowed_rewritten: FxHashSet<ObjectIdentifier> = FxHashSet::default();
+
+            for old_page in &base.pages.pages {
+                let raw = old_page.raw();
+                let page_id = raw.obj_id()?;
+                // If the update touches any indirect structural/content/resource reference of a
+                // page, fall back to a full open so cached resources/streams cannot go stale.
+                for key in [PARENT, RESOURCES, CONTENTS, MEDIA_BOX, CROP_BOX] {
+                    if let Some(r) = raw.get_ref(key)
+                        && delta_obj_nums.contains(&r.obj_number)
+                    {
+                        return None;
+                    }
+                }
+                if !delta_obj_nums.contains(&page_id.obj_number) {
+                    // SAFETY: `xref_reference` owns a clone of `base`'s `Arc<Data>`, so all
+                    // slices borrowed by `old_page` remain valid for as long as `xref` lives.
+                    pages.push(unsafe { old_page.rebind_xref(&root_ctx) });
+                    continue;
+                }
+
+                if !delta_map.contains_key(&page_id) {
+                    return None;
+                }
+
+                let new_dict = xref_reference.get_with::<Dict<'static>>(page_id, &root_ctx)?;
+                if !same_dict_except(raw, &new_dict, ANNOTS) {
+                    return None;
+                }
+
+                allowed_rewritten.insert(page_id);
+
+                let old_annots_ref = raw.get_ref(ANNOTS).map(ObjectIdentifier::from);
+                if let Some(annots_ref) = new_dict.get_ref(ANNOTS) {
+                    let annots_id: ObjectIdentifier = annots_ref.into();
+                    if delta_map.contains_key(&annots_id) {
+                        if touches_base(annots_id) && old_annots_ref != Some(annots_id) {
+                            return None;
+                        }
+                        // Ensure a rewritten indirect /Annots resolves to an Array.
+                        let _ = xref_reference.get_with::<Array<'static>>(annots_id, &root_ctx)?;
+                        allowed_rewritten.insert(annots_id);
+                    }
+                }
+
+                let old_annot_refs: FxHashSet<ObjectIdentifier> = raw
+                    .get::<Array<'_>>(ANNOTS)
+                    .map(|arr| {
+                        arr.raw_iter()
+                            .filter_map(|entry| match entry {
+                                MaybeRef::Ref(r) => Some(ObjectIdentifier::from(r)),
+                                MaybeRef::NotRef(_) => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(annots_arr) = new_dict.get::<Array<'static>>(ANNOTS) {
+                    for entry in annots_arr.raw_iter() {
+                        if let MaybeRef::Ref(r) = entry {
+                            let annot_id: ObjectIdentifier = r.into();
+                            if delta_map.contains_key(&annot_id) {
+                                // Only allow rewriting an existing base object if it was already an
+                                // annotation on this page; never let an update smuggle an unrelated
+                                // base object (e.g. an intermediate /Pages node or resource) via /Annots.
+                                if touches_base(annot_id) && !old_annot_refs.contains(&annot_id) {
+                                    return None;
+                                }
+                                let annot_dict = xref_reference
+                                    .get_with::<Dict<'static>>(annot_id, &root_ctx)?;
+                                if let Some(ty) = annot_dict.get::<Name<'_>>(TYPE)
+                                    && matches!(
+                                        ty.as_ref(),
+                                        b"ObjStm" | b"Page" | b"Pages" | b"Catalog" | b"XRef"
+                                    )
+                                {
+                                    return None;
+                                }
+                                allowed_rewritten.insert(annot_id);
+                            }
+                        }
+                    }
+                }
+
+                // SAFETY: `old_page.resources` borrows only from `base`'s `Arc<Data>`,
+                // kept alive by `xref_reference`.
+                let resources = unsafe { old_page.resources.rebind_xref(&root_ctx, None) };
+                pages.push(Page {
+                    inner: new_dict,
+                    media_box: old_page.media_box,
+                    crop_box: old_page.crop_box,
+                    rotation: old_page.rotation,
+                    page_streams: Arc::clone(&old_page.page_streams),
+                    resources,
+                    ctx: root_ctx.clone(),
+                });
+            }
+
+            // Every rewritten base object (or object number within the base range) must be
+            // an edited page, its original indirect /Annots array, or an annotation object
+            // already on an edited page.
+            for &id in delta_map.keys() {
+                if touches_base(id) && !allowed_rewritten.contains(&id) {
+                    return None;
+                }
+            }
+
+            if xref_reference.is_repaired() {
+                return None;
+            }
+
+            Some(Self {
+                pages: Pages {
+                    pages,
+                    xref: xref_reference,
+                    brute_force: false,
+                },
+                _xref: xref,
+            })
         }
 
         pub(crate) fn get(&self) -> &Pages<'_> {

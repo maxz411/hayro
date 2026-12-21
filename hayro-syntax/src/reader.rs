@@ -245,6 +245,49 @@ impl<'a> ReaderContext<'a> {
             ReaderContextInner::Dummy { .. } => {}
         }
     }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (ReaderContextInner::Shared(a), ReaderContextInner::Shared(b)) => Arc::ptr_eq(a, b),
+            (
+                ReaderContextInner::Dummy {
+                    in_content_stream: a,
+                },
+                ReaderContextInner::Dummy {
+                    in_content_stream: b,
+                },
+            ) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn rebind_xref<'b>(&self, root_ctx: &ReaderContext<'b>) -> ReaderContext<'b> {
+        match &self.0 {
+            ReaderContextInner::Shared(inner) => {
+                if !inner.in_content_stream
+                    && !inner.in_object_stream
+                    && inner.obj_number.is_none()
+                    && inner.parent_chain.is_empty()
+                {
+                    return root_ctx.clone();
+                }
+
+                ReaderContext(ReaderContextInner::Shared(Arc::new(ReaderContextData {
+                    xref: root_ctx.xref(),
+                    in_content_stream: inner.in_content_stream,
+                    in_object_stream: inner.in_object_stream,
+                    obj_number: inner.obj_number,
+                    parent_chain: inner.parent_chain.clone(),
+                })))
+            }
+            ReaderContextInner::Dummy { in_content_stream } => {
+                ReaderContext(ReaderContextInner::Dummy {
+                    in_content_stream: *in_content_stream,
+                })
+            }
+        }
+    }
 }
 
 pub trait Readable<'a>: Sized {

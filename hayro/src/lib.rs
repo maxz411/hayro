@@ -49,6 +49,8 @@ use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use hayro_interpret;
 pub use hayro_interpret::hayro_syntax;
@@ -82,10 +84,15 @@ pub(crate) struct GlobalState {
     aliasing_threshold: Option<u8>,
     hinting: bool,
     glyph_caching: bool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl GlobalState {
-    pub(crate) fn new(cache: &RenderCache<'_>, settings: &RenderSettings) -> Self {
+    pub(crate) fn new(
+        cache: &RenderCache<'_>,
+        settings: &RenderSettings,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             level: Level::new(),
             outline_cache: cache.outline_cache.clone(),
@@ -96,7 +103,15 @@ impl GlobalState {
             aliasing_threshold: settings.aliasing_threshold,
             hinting: settings.hinting,
             glyph_caching: settings.glyph_caching,
+            cancel,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 }
 
@@ -365,7 +380,7 @@ fn render_into_inner<'a>(
     ctx.reset_filter_effect();
     ctx.set_aliasing_threshold(render_settings.aliasing_threshold);
 
-    let global = GlobalState::new(cache, render_settings);
+    let global = GlobalState::new(cache, render_settings, interpreter_settings.cancel.clone());
     let mut device = Renderer::new(ctx, &global);
     device.incoming_unclipped = incoming_unclipped;
     let crop_box = page.intersected_crop_box().to_kurbo();
