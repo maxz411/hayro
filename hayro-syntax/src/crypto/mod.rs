@@ -52,6 +52,35 @@ pub(crate) struct Decryptor {
     metadata_id: Option<ObjectIdentifier>,
     permissions: u32,
     owner: bool,
+    /// The password it was opened with.
+    password: Vec<u8>,
+    /// The encryption dictionary's bytes and the file identifier the key was
+    /// derived from.
+    source: (Vec<u8>, Vec<u8>),
+}
+
+/// The password a file is opened with, and possibly a decryptor from the same
+/// file opened before, whose key is reused when the file is encrypted the same way.
+#[derive(Debug, Clone)]
+pub(crate) struct Secret {
+    password: Vec<u8>,
+    known: Option<crate::sync::Arc<Decryptor>>,
+}
+
+impl Secret {
+    pub(crate) fn password(password: &[u8]) -> Self {
+        Self {
+            password: password.to_vec(),
+            known: None,
+        }
+    }
+
+    pub(crate) fn known(encryption: &Encryption) -> Self {
+        Self {
+            password: encryption.0.password.clone(),
+            known: Some(encryption.0.clone()),
+        }
+    }
 }
 
 /// How a file is encrypted, for writing objects into it: an incremental update
@@ -93,8 +122,17 @@ impl Decryptor {
     pub(crate) fn new(
         dict: &Dict<'_>,
         id: &[u8],
-        password: &[u8],
+        secret: &Secret,
     ) -> Result<Self, DecryptionError> {
+        if let Some(known) = &secret.known
+            && known.source.0 == dict.data()
+            && known.source.1 == id
+        {
+            let mut known = Self::clone(known);
+            known.metadata_id = None;
+            return Ok(known);
+        }
+        let password = secret.password.as_slice();
         match Self::with_password(dict, id, password) {
             Err(PasswordProtected) if !password.is_empty() => Self::with_password(dict, id, b""),
             result => result,
@@ -203,6 +241,8 @@ impl Decryptor {
             metadata_id: None,
             permissions,
             owner,
+            password: password.to_vec(),
+            source: (dict.data().to_vec(), id.to_vec()),
         })
     }
 

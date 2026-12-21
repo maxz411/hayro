@@ -165,6 +165,20 @@ fn every_algorithm_round_trips() {
 }
 
 #[test]
+fn reopening_reuses_the_key() {
+    let pdf = open(fixture("aes_256"), "user");
+    let encryption = pdf.encryption().unwrap();
+    let saved = layer(annotations(&pdf.pages()[0])[0].object)
+        .apply(&pdf, None)
+        .unwrap();
+    let reopened = Pdf::new_with_encryption(saved, &encryption).unwrap();
+    assert_eq!(annotations(&reopened.pages()[0]).len(), 3);
+    // A file encrypted another way derives its key from the same password.
+    let other = Pdf::new_with_encryption(fixture("aes_128"), &encryption).unwrap();
+    assert_eq!(annotations(&other.pages()[0]).len(), 1);
+}
+
+#[test]
 fn permissions_and_the_owner_password() {
     let pdf = open(fixture("aes_256"), "user");
     let encryption = pdf.encryption().unwrap();
