@@ -31,8 +31,12 @@ pub(crate) fn decode_image_cropped(
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if u64::from(obj.width()) * u64::from(obj.height()) >= 131_072 {
         let dict = obj.stream.dict();
-        let has_smask_in_data = matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2));
-        if !has_smask_in_data
+        let may_have_embedded_alpha = matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2))
+            && obj
+                .stream
+                .filters()
+                .contains(&hayro_syntax::Filter::JpxDecode);
+        if !may_have_embedded_alpha
             && let Some(s_mask) = dict
                 .get::<Stream<'_>>(SMASK)
                 .or_else(|| dict.get::<Stream<'_>>(MASK))
@@ -277,9 +281,37 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
     }
 
     fn decode_alpha(&mut self, image: &mut ImageData) -> Option<LumaData> {
-        let matte = self.resolve_matte();
+        let dict = self.obj.stream.dict();
+        let smask_in_data = dict.get::<u8>(SMASK_IN_DATA);
 
-        if let Some((Some(alpha), matte_rgb)) = matte {
+        // Only decoders of formats with an alpha channel, like JPEG 2000, produce one.
+        if let Some(1 | 2) = smask_in_data
+            && let Some(mut data) = self
+                .ctx
+                .decoded
+                .image_data
+                .as_mut()
+                .and_then(|image| image.alpha.take())
+        {
+            // Drop an invalid alpha channel so the image itself still renders (PDFJS-19611).
+            fix_image_length(&mut data, self.ctx.width, &mut self.ctx.height, 0, 1)?;
+
+            if smask_in_data == Some(2) {
+                unpremultiply(image, &data, &[0; 3]);
+            }
+
+            return Some(LumaData {
+                data,
+                width: self.ctx.width,
+                height: self.ctx.height,
+                interpolate: self.obj.interpolate,
+                scale_factors: self.ctx.scale_factors,
+            });
+        }
+
+        if let Some((alpha, matte_rgb)) = self.resolve_matte() {
+            let alpha = alpha?;
+
             if alpha.width == self.ctx.width && alpha.height == self.ctx.height {
                 unpremultiply(image, &alpha.data, &matte_rgb);
             }
@@ -287,36 +319,8 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
             return Some(alpha);
         }
 
-        // Drop an invalid alpha channel so the image itself still renders (PDFJS-19611).
-        let dict = self.obj.stream.dict();
-
-        let smask_in_data = dict.get::<u8>(SMASK_IN_DATA);
-
-        if let Some(1 | 2) = smask_in_data {
-            let mut data = self
-                .ctx
-                .decoded
-                .image_data
-                .as_mut()
-                .and_then(|image| image.alpha.take())?;
-            fix_image_length(&mut data, self.ctx.width, &mut self.ctx.height, 0, 1)?;
-
-            if smask_in_data == Some(2) {
-                unpremultiply(image, &data, &[0; 3]);
-            }
-
-            Some(LumaData {
-                data,
-                width: self.ctx.width,
-                height: self.ctx.height,
-                interpolate: self.obj.interpolate,
-                scale_factors: self.ctx.scale_factors,
-            })
-            // A broken `SMask` with `/Matte` already failed to decode above.
-        } else if matte.is_some() {
-            None
-            // `SMask` takes precedence over `Mask`.
-        } else if let Some(s_mask) = dict
+        // `SMask` takes precedence over `Mask`.
+        if let Some(s_mask) = dict
             .get::<Stream<'_>>(SMASK)
             .or_else(|| dict.get::<Stream<'_>>(MASK))
         {
