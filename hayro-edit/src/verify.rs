@@ -61,6 +61,9 @@ impl Expected {
     /// as it does over one buffer that holds the base and appends updates,
     /// nothing is copied or compared byte for byte.
     pub fn verify(&self, base: &Pdf, saved: &Pdf) -> Result<(), Error> {
+        if base.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         let (old, new) = (base.data().as_ref(), saved.data().as_ref());
         let prefix = new.get(..old.len()).ok_or(Error::Damaged)?;
         if prefix.as_ptr() != old.as_ptr() && prefix != old {
@@ -150,6 +153,12 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
 /// cross-reference data on both sides. An object number the base uses counts
 /// whatever generation the update gives it.
 fn rewritten(base: &Pdf, saved: &Pdf, base_len: usize) -> BTreeSet<ObjectIdentifier> {
+    if let Some(set) = saved
+        .xref()
+        .overlay_rewritten_base_objects(base.xref(), base_len)
+    {
+        return set;
+    }
     let old: HashSet<u32> = base
         .xref()
         .locations()

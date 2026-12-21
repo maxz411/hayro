@@ -601,6 +601,9 @@ impl Renderer<'_> {
         image: hayro_interpret::Image<'a, '_>,
         props: ImageDrawProps<'a>,
     ) {
+        if self.global.is_cancelled() {
+            return;
+        }
         let local = Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64);
         if self.misses_target(props.transform.transform_rect_bbox(local)) {
             return;

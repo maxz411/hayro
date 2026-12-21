@@ -44,7 +44,7 @@ impl<'a> Dict<'a> {
     pub fn data(&self) -> &'a [u8] {
         match &self.0 {
             Inner::Empty => &[],
-            Inner::Some(repr) => repr.data,
+            Inner::Some(repr) => repr.parsed.data,
         }
     }
 
@@ -113,6 +113,28 @@ impl<'a> Dict<'a> {
         Reader::new(&self.data()[offset..]).read_with_context::<MaybeRef<T>>(self.ctx())
     }
 
+    /// An iterator over raw values for every distinct key in the dictionary
+    /// without sorting or allocating.
+    pub fn raw_values(&self) -> impl Iterator<Item = MaybeRef<Object<'a>>> + '_ {
+        let offsets = self.offsets();
+        let data = self.data();
+        let ctx = self.ctx();
+        let unsorted = offsets.len() <= MAX_UNSORTED_LEN;
+        offsets
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, (name, offset))| {
+                if unsorted
+                    && offsets[..i]
+                        .iter()
+                        .any(|(prev, _)| prev.as_ref() == name.as_ref())
+                {
+                    return None;
+                }
+                Reader::new(&data[*offset..]).read_with_context::<MaybeRef<Object<'a>>>(ctx)
+            })
+    }
+
     pub(crate) fn ctx(&self) -> &ReaderContext<'a> {
         match &self.0 {
             Inner::Empty => ReaderContext::dummy_ref(),
@@ -120,10 +142,39 @@ impl<'a> Dict<'a> {
         }
     }
 
+    /// Rebind this dictionary to a new `XRef` that keeps the underlying data alive.
+    ///
+    /// # Safety
+    /// Every byte slice referenced by `self` (its raw `data` and key `Name`s) must remain
+    /// valid for `'b`.
+    pub(crate) unsafe fn rebind_xref<'b>(
+        &self,
+        root_ctx: &ReaderContext<'b>,
+        reused: Option<(&ReaderContext<'a>, &ReaderContext<'b>)>,
+    ) -> Dict<'b> {
+        match &self.0 {
+            Inner::Empty => Dict(Inner::Empty),
+            Inner::Some(repr) => {
+                let new_ctx = match reused {
+                    Some((old, new)) if repr.ctx.ptr_eq(old) => new.clone(),
+                    _ => repr.ctx.rebind_xref(root_ctx),
+                };
+                // SAFETY: `ParsedDict<'a>` and `ParsedDict<'b>` differ only in lifetime,
+                // and the caller guarantees the backing data lives at least `'b`.
+                let new_parsed: Arc<ParsedDict<'b>> =
+                    unsafe { core::mem::transmute(Arc::clone(&repr.parsed)) };
+                Dict(Inner::Some(Arc::new(Repr {
+                    parsed: new_parsed,
+                    ctx: new_ctx,
+                })))
+            }
+        }
+    }
+
     fn offsets(&self) -> &[(Name<'a>, usize)] {
         match &self.0 {
             Inner::Empty => &[],
-            Inner::Some(repr) => &repr.offsets,
+            Inner::Some(repr) => &repr.parsed.offsets,
         }
     }
 
@@ -243,8 +294,7 @@ fn read_inner<'a>(
     }
 
     Some(Dict(Inner::Some(Arc::new(Repr {
-        data,
-        offsets,
+        parsed: Arc::new(ParsedDict { data, offsets }),
         ctx: ctx.clone(),
     }))))
 }
@@ -341,9 +391,13 @@ where
 
 object!(Dict<'a>, Dict);
 
-struct Repr<'a> {
+struct ParsedDict<'a> {
     data: &'a [u8],
     offsets: Vec<(Name<'a>, usize)>,
+}
+
+struct Repr<'a> {
+    parsed: Arc<ParsedDict<'a>>,
     ctx: ReaderContext<'a>,
 }
 

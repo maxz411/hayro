@@ -51,16 +51,21 @@ impl Renderer<'_> {
         let mut renderer = Renderer::new(&mut ctx, self.global);
         renderer.inside_pattern = true;
 
-        for j in y.copies.clone() {
+        'rows: for j in y.copies.clone() {
             for i in x.copies.clone() {
+                if self.global.is_cancelled() {
+                    break 'rows;
+                }
                 let offset = Affine::translate((f64::from(i) * x.step, f64::from(j) * y.step));
                 t.interpret(&mut renderer, to_texture * offset);
             }
         }
 
         let mut pixmap = Pixmap::new(x.size, y.size);
-        ctx.flush();
-        ctx.render(&mut pixmap, &mut vello_cpu::Resources::default());
+        if !self.global.is_cancelled() {
+            ctx.flush();
+            ctx.render(&mut pixmap, &mut vello_cpu::Resources::default());
+        }
 
         pixmap
     }

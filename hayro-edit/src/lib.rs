@@ -239,6 +239,9 @@ pub struct Editable {
 
 impl Editable {
     fn new(pdf: &Pdf) -> Result<Self, Error> {
+        if pdf.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         Ok(Self {
             first_free: numbers::first_free(pdf)?,
             base: Self::identify(pdf),
@@ -294,6 +297,9 @@ impl Layer {
         offset: usize,
         modified: Option<i64>,
     ) -> Result<Update, Error> {
+        if base.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         if self.edits.is_empty() {
             return Ok(Update {
                 bytes: Vec::new(),
@@ -316,6 +322,9 @@ impl Layer {
         offset: usize,
         modified: Option<i64>,
     ) -> Result<Vec<u8>, Error> {
+        if base.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         if self.edits.is_empty() {
             return Ok(Vec::new());
         }
@@ -333,17 +342,18 @@ impl Layer {
         if update.bytes.is_empty() {
             return Ok(update.bytes);
         }
-        let mut saved = Vec::with_capacity(offset + update.bytes.len());
-        saved.extend_from_slice(base.data().as_ref());
-        saved.resize(offset, b' ');
-        saved.extend_from_slice(&update.bytes);
-        update.expected.verify(base, &verify::open(base, saved)?)?;
+        let saved =
+            Pdf::with_update(base, update.bytes.clone(), offset).map_err(|_| Error::Damaged)?;
+        update.expected.verify(base, &saved)?;
         Ok(update.bytes)
     }
 
     /// `base`'s bytes followed by this layer's update, verified as
     /// [`Layer::update`] is.
     pub fn apply(&self, base: &Pdf, modified: Option<i64>) -> Result<Vec<u8>, Error> {
+        if base.xref().is_overlay() {
+            return Err(Error::OverlayBase);
+        }
         let base_bytes = base.data().as_ref();
         if self.edits.is_empty() {
             return Ok(base_bytes.to_vec());
@@ -393,6 +403,9 @@ pub enum Error {
         /// The object.
         object: ObjectIdentifier,
     },
+    /// The base PDF is an incremental overlay from [`Pdf::with_update`], whose
+    /// [`Pdf::data`] does not hold the full file bytes.
+    OverlayBase,
 }
 
 impl core::fmt::Display for Error {
@@ -413,6 +426,9 @@ impl core::fmt::Display for Error {
                 "object {} {} on page {page} is listed by more than one page",
                 object.obj_number, object.gen_number
             ),
+            Self::OverlayBase => {
+                write!(f, "cannot edit an incremental overlay PDF; use a full PDF")
+            }
         }
     }
 }

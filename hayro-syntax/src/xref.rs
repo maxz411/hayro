@@ -18,7 +18,7 @@ use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
-use crate::sync::{Arc, FxHashMap, RwLock, RwLockExt};
+use crate::sync::{Arc, FxHashMap, OnceLock};
 use crate::trivia::is_white_space_character;
 use crate::util::findr_needle;
 use crate::{PdfData, object};
@@ -41,7 +41,7 @@ pub(crate) enum XRefError {
 pub(crate) fn root_xref(data: PdfData, password: &Secret) -> Result<XRef, XRefError> {
     let mut xref_map = FxHashMap::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
-    let trailer =
+    let (trailer, xref_depth) =
         populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map).ok_or(XRefError::Unknown)?;
 
     XRef::new(
@@ -49,6 +49,8 @@ pub(crate) fn root_xref(data: PdfData, password: &Secret) -> Result<XRef, XRefEr
         xref_map,
         XRefInput::TrailerDictData(trailer),
         false,
+        Some(xref_pos),
+        Some(xref_depth),
         password,
     )
 }
@@ -57,7 +59,16 @@ pub(crate) fn fallback(data: PdfData, password: &Secret) -> Option<XRef> {
     let (xref_map, xref_input) = fallback_xref_map(&data, password);
 
     if let Some(xref_input) = xref_input {
-        XRef::new(data.clone(), xref_map, xref_input, true, password).ok()
+        XRef::new(
+            data.clone(),
+            xref_map,
+            xref_input,
+            true,
+            None,
+            None,
+            password,
+        )
+        .ok()
     } else {
         None
     }
@@ -228,6 +239,8 @@ fn fallback_xref_map_inner<'a>(
             xref_map.clone(),
             XRefInput::TrailerDictData(trailer_dict.as_ref().map(|d| d.data()).unwrap()),
             true,
+            None,
+            None,
             password,
         ) {
             let ctx = ReaderContext::new(&xref, false);
@@ -260,6 +273,8 @@ impl XRef {
         xref_map: XrefMap,
         input: XRefInput<'_>,
         repaired: bool,
+        last_xref_pos: Option<usize>,
+        xref_depth: Option<usize>,
         password: &Secret,
     ) -> Result<Self, XRefError> {
         // The trailer can only be resolved once the xref exists.
@@ -275,12 +290,16 @@ impl XRef {
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
-            map: Arc::new(RwLock::new(MapRepr { xref_map, repaired })),
+            map: Arc::new(MapRepr::new(xref_map, repaired)),
+            repaired: OnceLock::new(),
             decryptor: None,
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
             trailer_data,
             trailer,
+            last_xref_pos,
+            xref_depth,
+            overlay: None,
             password: password.clone(),
         })));
 
@@ -304,7 +323,7 @@ impl XRef {
         match &mut xref.0 {
             Inner::Dummy => unreachable!(),
             Inner::Some(r) => {
-                let mutable = Arc::make_mut(r);
+                let mutable = Arc::get_mut(r).unwrap();
                 mutable.decryptor = decryptor.clone().map(Arc::new);
             }
         }
@@ -364,7 +383,7 @@ impl XRef {
         match &mut xref.0 {
             Inner::Dummy => unreachable!(),
             Inner::Some(r) => {
-                let mutable = Arc::make_mut(r);
+                let mutable = Arc::get_mut(r).unwrap();
                 mutable.trailer_data = trailer_data;
                 mutable.decryptor = decryptor.map(Arc::new);
                 mutable.has_ocgs = has_ocgs;
@@ -375,6 +394,187 @@ impl XRef {
         Ok(xref)
     }
 
+    /// Whether this cross-reference table is an incremental overlay over a base
+    /// PDF whose appended bytes are stored separately from [`Pdf::data`](crate::Pdf::data).
+    pub fn is_overlay(&self) -> bool {
+        matches!(&self.0, Inner::Some(r) if r.overlay.is_some())
+    }
+
+    pub(crate) fn full_bytes_len(&self) -> usize {
+        match &self.0 {
+            Inner::Dummy => 0,
+            Inner::Some(r) => match &r.overlay {
+                Some(ov) => ov.offset.saturating_add(ov.data.get().as_ref().len()),
+                None => r.data.get().as_ref().len(),
+            },
+        }
+    }
+
+    pub(crate) fn combined_bytes(&self) -> Option<Vec<u8>> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let ov = r.overlay.as_ref()?;
+        Some(combined_overlay_bytes(r.data.get().as_ref(), ov))
+    }
+
+    pub(crate) fn with_update(base: &Self, update: PdfData, offset: usize) -> Option<Self> {
+        let Inner::Some(base_repr) = &base.0 else {
+            return None;
+        };
+        if base_repr.overlay.is_some() {
+            return None;
+        }
+        let base_last_xref_pos = base_repr.last_xref_pos?;
+        let new_depth = base_repr.xref_depth?.checked_add(1)?;
+        if new_depth > MAX_XREF_CHAIN_DEPTH {
+            return None;
+        }
+        let base_len = base_repr.data.get().as_ref().len();
+        if offset < base_len {
+            return None;
+        }
+        if base_repr.map.repaired || base_repr.repaired.get().is_some() {
+            return None;
+        }
+
+        let update_bytes = update.as_ref();
+        let xref_pos = find_last_xref_pos(update_bytes)?;
+        let local_xref_pos = xref_pos.checked_sub(offset)?;
+        if local_xref_pos >= update_bytes.len() {
+            return None;
+        }
+
+        let mut reader = Reader::new(update_bytes);
+        reader.jump(local_xref_pos);
+        reader.skip_white_spaces_and_comments();
+
+        let mut delta_map = FxHashMap::default();
+        let (trailer_bytes, prev_pos) = if reader
+            .clone()
+            .read_without_context::<ObjectIdentifier>()
+            .is_some()
+        {
+            parse_incremental_xref_stream(&mut reader, &mut delta_map, offset, update_bytes)?
+        } else {
+            parse_incremental_xref_table(&mut reader, &mut delta_map, offset, update_bytes)?
+        };
+
+        if prev_pos != base_last_xref_pos {
+            return None;
+        }
+
+        let old_trailer = base.trailer()?;
+        let new_trailer =
+            Reader::new(trailer_bytes).read_with_context::<Dict<'_>>(&ReaderContext::dummy())?;
+        for key in [ROOT, INFO, ENCRYPT, ID] {
+            if !same_raw_entry(&old_trailer, &new_trailer, key) {
+                return None;
+            }
+        }
+
+        let protected = [
+            Some(base_repr.trailer_data.root_ref.obj_number),
+            Some(base_repr.trailer_data.pages_ref.obj_number),
+            old_trailer.get_ref(INFO).map(|r| r.obj_number),
+            old_trailer.get_ref(ENCRYPT).map(|r| r.obj_number),
+        ];
+        if delta_map.keys().any(|id| {
+            protected.contains(&Some(id.obj_number)) || base_repr.map.is_obj_stream(id.obj_number)
+        }) {
+            return None;
+        }
+
+        let start = (trailer_bytes.as_ptr() as usize).wrapping_sub(update_bytes.as_ptr() as usize);
+        let end = start.wrapping_add(trailer_bytes.len());
+        if end > update_bytes.len() || start > end {
+            return None;
+        }
+
+        let overlay = Arc::new(OverlayRepr {
+            data: Arc::new(Data::new(update)),
+            offset,
+            xref_map: delta_map,
+            trailer: start..end,
+        });
+
+        Some(Self(Inner::Some(Arc::new(SomeRepr {
+            data: base_repr.data.clone(),
+            map: base_repr.map.clone(),
+            repaired: OnceLock::new(),
+            metadata: base_repr.metadata.clone(),
+            decryptor: base_repr.decryptor.clone(),
+            has_ocgs: base_repr.has_ocgs,
+            password: base_repr.password.clone(),
+            trailer_data: base_repr.trailer_data,
+            trailer: None,
+            last_xref_pos: Some(xref_pos),
+            xref_depth: Some(new_depth),
+            overlay: Some(overlay),
+        }))))
+    }
+
+    pub(crate) fn overlay_info(
+        &self,
+    ) -> Option<(
+        &XrefMap,
+        impl Fn(ObjectIdentifier) -> bool + '_,
+        Option<u32>,
+    )> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let ov = r.overlay.as_ref()?;
+        let base_map = &r.map;
+        Some((
+            &ov.xref_map,
+            move |id| base_map.xref_map.contains_key(&id),
+            base_map.highest_obj_num,
+        ))
+    }
+
+    /// When `self` is an unrepaired incremental overlay sharing `base`'s
+    /// cross-reference table, return the set of `base` object identifiers that
+    /// were rewritten into the update (`offset >= base_len`), in time
+    /// proportional to the update rather than the whole file.
+    pub fn overlay_rewritten_base_objects(
+        &self,
+        base: &Self,
+        base_len: usize,
+    ) -> Option<BTreeSet<ObjectIdentifier>> {
+        let (Inner::Some(sr), Inner::Some(br)) = (&self.0, &base.0) else {
+            return None;
+        };
+        let ov = sr.overlay.as_ref()?;
+        if !Arc::ptr_eq(&sr.map, &br.map) || self.is_repaired() || base.is_repaired() {
+            return None;
+        }
+        if ov.offset < base_len {
+            return None;
+        }
+        let base_map = &br.map;
+        if base_map.max_offset >= base_len {
+            return None;
+        }
+        let mut rewritten = BTreeSet::new();
+        for id in ov.xref_map.keys() {
+            if base_map.is_obj_stream(id.obj_number) {
+                // Rewriting an object stream takes every object in it along: fall back.
+                return None;
+            }
+            if base_map.xref_map.contains_key(id) {
+                rewritten.insert(*id);
+            } else if base_map
+                .highest_obj_num
+                .is_some_and(|max| id.obj_number <= max)
+            {
+                // Possible cross-generation override or hole fill: fall back to full scan.
+                return None;
+            }
+        }
+        Some(rewritten)
+    }
+
     pub(crate) fn dummy() -> &'static Self {
         &DUMMY_XREF
     }
@@ -382,7 +582,22 @@ impl XRef {
     pub(crate) fn len(&self) -> usize {
         match &self.0 {
             Inner::Dummy => 0,
-            Inner::Some(r) => r.map.get().xref_map.len(),
+            Inner::Some(r) => {
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.xref_map.len();
+                }
+                match &r.overlay {
+                    None => r.map.xref_map.len(),
+                    Some(ov) => {
+                        let extra = ov
+                            .xref_map
+                            .keys()
+                            .filter(|k| !r.map.xref_map.contains_key(k))
+                            .count();
+                        r.map.xref_map.len() + extra
+                    }
+                }
+            }
         }
     }
 
@@ -410,7 +625,7 @@ impl XRef {
     pub fn is_repaired(&self) -> bool {
         match &self.0 {
             Inner::Dummy => false,
-            Inner::Some(r) => r.map.get().repaired,
+            Inner::Some(r) => r.map.repaired || r.repaired.get().is_some(),
         }
     }
 
@@ -420,7 +635,11 @@ impl XRef {
         let Inner::Some(r) = &self.0 else {
             return None;
         };
-        let data = r.data.get().as_ref().get(r.trailer.clone()?)?;
+        let data = if let Some(ov) = &r.overlay {
+            ov.data.get().as_ref().get(ov.trailer.clone())?
+        } else {
+            r.data.get().as_ref().get(r.trailer.clone()?)?
+        };
         Reader::new(data).read_with_context::<Dict<'_>>(&ReaderContext::new(self, false))
     }
 
@@ -428,12 +647,8 @@ impl XRef {
     pub fn locations(&self) -> Vec<(ObjectIdentifier, ObjectLocation)> {
         match &self.0 {
             Inner::Dummy => Vec::new(),
-            Inner::Some(r) => r
-                .map
-                .get()
-                .xref_map
-                .iter()
-                .map(|(id, entry)| {
+            Inner::Some(r) => {
+                let to_loc = |(id, entry): (&ObjectIdentifier, &EntryType)| {
                     let location = match *entry {
                         EntryType::Normal(offset) => ObjectLocation::Offset(offset),
                         EntryType::ObjStream(stream, index) => {
@@ -441,8 +656,26 @@ impl XRef {
                         }
                     };
                     (*id, location)
-                })
-                .collect(),
+                };
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.xref_map.iter().map(to_loc).collect();
+                }
+                match &r.overlay {
+                    None => r.map.xref_map.iter().map(to_loc).collect(),
+                    Some(ov) => {
+                        let mut out = Vec::with_capacity(r.map.xref_map.len() + ov.xref_map.len());
+                        out.extend(
+                            r.map
+                                .xref_map
+                                .iter()
+                                .filter(|(id, _)| !ov.xref_map.contains_key(id))
+                                .map(to_loc),
+                        );
+                        out.extend(ov.xref_map.iter().map(to_loc));
+                        out
+                    }
+                }
+            }
         }
     }
 
@@ -450,7 +683,22 @@ impl XRef {
     pub fn highest_object_number(&self) -> Option<u32> {
         match &self.0 {
             Inner::Dummy => None,
-            Inner::Some(r) => r.map.get().xref_map.keys().map(|id| id.obj_number).max(),
+            Inner::Some(r) => {
+                if let Some(rep) = r.repaired.get() {
+                    return rep.map.highest_obj_num;
+                }
+                let base_max = r.map.highest_obj_num;
+                match &r.overlay {
+                    None => base_max,
+                    Some(ov) => {
+                        let ov_max = ov.xref_map.keys().map(|id| id.obj_number).max();
+                        match (base_max, ov_max) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -466,16 +714,20 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
             Inner::Some(r) => {
-                let locked = r.map.get();
-                let mut elements = locked
+                let (base_map, ov_map) = match r.repaired.get() {
+                    Some(rep) => (&rep.map, None),
+                    None => (&*r.map, r.overlay.as_ref().map(|ov| &ov.xref_map)),
+                };
+                let mut elements = base_map
                     .xref_map
                     .iter()
+                    .filter(|(id, _)| ov_map.is_none_or(|m| !m.contains_key(id)))
                     .map(|(id, e)| {
                         let offset = match e {
                             EntryType::Normal(o) => (*o, 0),
                             EntryType::ObjStream(id, index) => {
                                 if let Some(EntryType::Normal(offset)) =
-                                    locked.xref_map.get(&ObjectIdentifier::new(*id, 0))
+                                    base_map.xref_map.get(&ObjectIdentifier::new(*id, 0))
                                 {
                                     (*offset, *index)
                                 } else {
@@ -487,6 +739,16 @@ impl XRef {
                         (*id, offset)
                     })
                     .collect::<Vec<_>>();
+
+                if let Some(m) = ov_map {
+                    elements.extend(m.iter().map(|(id, e)| {
+                        let offset = match e {
+                            EntryType::Normal(o) => (*o, 0),
+                            EntryType::ObjStream(_, index) => (usize::MAX, *index),
+                        };
+                        (*id, offset)
+                    }));
+                }
 
                 elements.sort_by_key(|e1| e1.1);
 
@@ -512,14 +774,21 @@ impl XRef {
             unreachable!();
         };
 
-        let mut locked = r.map.put();
-        if locked.repaired {
+        if r.map.repaired {
             return;
         }
 
-        let (xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
-        locked.xref_map = xref_map;
-        locked.repaired = true;
+        let _ = r.repaired.get_or_init(|| {
+            let full_data: PdfData = match &r.overlay {
+                Some(ov) => combined_overlay_bytes(r.data.get().as_ref(), ov).into(),
+                None => r.data.get().clone(),
+            };
+            let (xref_map, _) = fallback_xref_map(&full_data, &r.password);
+            RepairedState {
+                data: Arc::new(Data::new(full_data)),
+                map: MapRepr::new(xref_map, true),
+            }
+        });
     }
 
     pub(crate) fn encryption(&self) -> Option<crate::crypto::Encryption> {
@@ -601,17 +870,38 @@ impl XRef {
             return None;
         };
 
-        // The flag must describe the map this entry came from.
-        let (entry, was_repaired) = {
-            let locked = repr.map.get();
-            (*locked.xref_map.get(&id)?, locked.repaired)
-        };
-
-        let mut r = Reader::new(repr.data.get().as_ref());
         let caller_ctx = ctx;
         let mut ctx = ctx.clone();
         ctx.set_obj_number(id);
         ctx.set_in_content_stream(false);
+
+        let (data, map, was_repaired) = if let Some(rep) = repr.repaired.get() {
+            (&rep.data, &rep.map, true)
+        } else {
+            if let Some(ov) = &repr.overlay
+                && let Some(&EntryType::Normal(virtual_offset)) = ov.xref_map.get(&id)
+            {
+                let local_offset = virtual_offset.checked_sub(ov.offset)?;
+                let mut r = Reader::new(ov.data.get().as_ref());
+                ctx.set_in_object_stream(false);
+                r.jump(local_offset);
+
+                if let Some(object) = r.read_with_context::<IndirectObject<T>>(&ctx) {
+                    if object.id() == &id {
+                        return Some(object.get());
+                    }
+                } else if r.skip::<IndirectObject<Object<'_>>>(false).is_some() {
+                    return None;
+                }
+
+                return self.repair_and_get(id, caller_ctx, !may_repair);
+            }
+
+            (&repr.data, &*repr.map, repr.map.repaired)
+        };
+
+        let entry = *map.xref_map.get(&id)?;
+        let mut r = Reader::new(data.get().as_ref());
 
         match entry {
             EntryType::Normal(offset) => {
@@ -638,16 +928,13 @@ impl XRef {
                     return None;
                 }
 
-                if !matches!(
-                    repr.map.get().xref_map.get(&obj_stream_id),
-                    Some(EntryType::Normal(_))
-                ) {
+                if !matches!(map.xref_map.get(&obj_stream_id), Some(EntryType::Normal(_))) {
                     return None;
                 }
 
                 ctx.parent_chain_push(id);
 
-                let object_stream = repr.data.object_stream(obj_stream_id, &ctx)?;
+                let object_stream = data.object_stream(obj_stream_id, &ctx)?;
 
                 if object_stream.obj_number(index) == Some(id.obj_number) {
                     return object_stream.get(index, &ctx);
@@ -708,17 +995,74 @@ pub enum ObjectLocation {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum EntryType {
+pub(crate) enum EntryType {
     Normal(usize),
     ObjStream(u32, u32),
 }
 
-type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
+pub(crate) type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 
 #[derive(Debug)]
 struct MapRepr {
     xref_map: XrefMap,
     repaired: bool,
+    highest_obj_num: Option<u32>,
+    max_offset: usize,
+    /// Sorted, deduplicated object numbers of object streams referenced by
+    /// `EntryType::ObjStream` entries in `xref_map`.
+    obj_streams: Box<[u32]>,
+}
+
+impl MapRepr {
+    fn new(xref_map: XrefMap, repaired: bool) -> Self {
+        let mut highest_obj_num = None;
+        let mut max_offset = 0;
+        let mut obj_streams = Vec::new();
+        for (id, entry) in &xref_map {
+            highest_obj_num =
+                Some(highest_obj_num.map_or(id.obj_number, |m: u32| m.max(id.obj_number)));
+            match *entry {
+                EntryType::Normal(off) => max_offset = max_offset.max(off),
+                EntryType::ObjStream(stream, _) => obj_streams.push(stream),
+            }
+        }
+        obj_streams.sort_unstable();
+        obj_streams.dedup();
+        Self {
+            xref_map,
+            repaired,
+            highest_obj_num,
+            max_offset,
+            obj_streams: obj_streams.into_boxed_slice(),
+        }
+    }
+
+    fn is_obj_stream(&self, obj_num: u32) -> bool {
+        self.obj_streams.binary_search(&obj_num).is_ok()
+    }
+}
+
+#[derive(Debug)]
+struct RepairedState {
+    data: Arc<Data>,
+    map: MapRepr,
+}
+
+#[derive(Debug)]
+struct OverlayRepr {
+    data: Arc<Data>,
+    offset: usize,
+    xref_map: XrefMap,
+    trailer: Range<usize>,
+}
+
+fn combined_overlay_bytes(base_bytes: &[u8], ov: &OverlayRepr) -> Vec<u8> {
+    let update_bytes = ov.data.get().as_ref();
+    let mut combined = Vec::with_capacity(ov.offset.saturating_add(update_bytes.len()));
+    combined.extend_from_slice(base_bytes);
+    combined.resize(ov.offset, b' ');
+    combined.extend_from_slice(update_bytes);
+    combined
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -738,10 +1082,11 @@ impl TrailerData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SomeRepr {
     data: Arc<Data>,
-    map: Arc<RwLock<MapRepr>>,
+    map: Arc<MapRepr>,
+    repaired: OnceLock<RepairedState>,
     metadata: Arc<Metadata>,
     decryptor: Option<Arc<Decryptor>>,
     has_ocgs: bool,
@@ -749,6 +1094,12 @@ struct SomeRepr {
     trailer_data: TrailerData,
     /// Where the newest trailer dictionary sits in the data.
     trailer: Option<Range<usize>>,
+    /// Virtual offset of the newest xref section, when opened from valid xref data.
+    last_xref_pos: Option<usize>,
+    /// Number of cross-reference sections in the `/Prev` / `/XRefStm` chain.
+    xref_depth: Option<usize>,
+    /// Incremental revision layered on top of `data` and `map`.
+    overlay: Option<Arc<OverlayRepr>>,
 }
 
 #[derive(Debug, Clone)]
@@ -795,9 +1146,14 @@ impl XRefEntry {
     }
 }
 
-fn populate_xref_impl<'a>(data: &'a [u8], pos: usize, xref_map: &mut XrefMap) -> Option<&'a [u8]> {
+fn populate_xref_impl<'a>(
+    data: &'a [u8],
+    pos: usize,
+    xref_map: &mut XrefMap,
+) -> Option<(&'a [u8], usize)> {
     let mut visited = BTreeSet::new();
-    populate_xref_impl_inner(data, pos, xref_map, &mut visited)
+    let trailer = populate_xref_impl_inner(data, pos, xref_map, &mut visited)?;
+    Some((trailer, visited.len()))
 }
 
 const MAX_XREF_CHAIN_DEPTH: usize = 256;
@@ -1162,6 +1518,178 @@ impl ObjectStream {
         ctx.set_in_object_stream(true);
 
         r.read_with_context::<T>(&ctx)
+    }
+}
+
+fn parse_incremental_xref_table<'a>(
+    reader: &mut Reader<'a>,
+    delta_map: &mut XrefMap,
+    offset: usize,
+    update_bytes: &'a [u8],
+) -> Option<(&'a [u8], usize)> {
+    let trailer = {
+        let mut trailer_reader = reader.clone();
+        read_xref_table_trailer(&mut trailer_reader, &ReaderContext::dummy())?
+    };
+
+    if trailer.contains_key(XREF_STM) {
+        return None;
+    }
+
+    let prev = trailer.get::<usize>(PREV)?;
+
+    reader.skip_white_spaces();
+    reader.forward_tag(b"xref")?;
+    reader.skip_white_spaces();
+
+    while let Some(header) = reader.read_without_context::<SubsectionHeader>() {
+        reader.skip_white_spaces();
+        let start = header.start;
+        let end = start.checked_add(header.num_entries)?;
+
+        for obj_number in start..end {
+            let bytes = reader.read_bytes(XREF_ENTRY_LEN)?;
+            let entry = XRefEntry::read(bytes)?;
+
+            if !entry.used {
+                // Any non-zero free entry may delete an older object: fall back to full open.
+                if obj_number != 0 {
+                    return None;
+                }
+                continue;
+            }
+
+            let local_off = entry.offset.checked_sub(offset)?;
+            if local_off >= update_bytes.len() {
+                return None;
+            }
+            let id = ObjectIdentifier::new(obj_number, entry.gen_number);
+            let mut probe = Reader::new(&update_bytes[local_off..]);
+            if probe.read_without_context::<ObjectIdentifier>() != Some(id) {
+                return None;
+            }
+            delta_map.insert(id, EntryType::Normal(entry.offset));
+        }
+    }
+
+    Some((trailer.data(), prev))
+}
+
+fn parse_incremental_xref_stream<'a>(
+    reader: &mut Reader<'a>,
+    delta_map: &mut XrefMap,
+    offset: usize,
+    update_bytes: &'a [u8],
+) -> Option<(&'a [u8], usize)> {
+    let stream = reader
+        .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
+        .get();
+
+    if stream.dict().contains_key(XREF_STM) {
+        return None;
+    }
+
+    let prev = stream.dict().get::<usize>(PREV)?;
+    let size = stream.dict().get::<u32>(SIZE)?;
+    let [f1_len, f2_len, f3_len] = stream.dict().get::<[u8; 3]>(W)?;
+
+    if f2_len == 0 || f2_len > size_of::<u64>() as u8 {
+        return None;
+    }
+
+    let xref_data = stream.decoded_data().ok()?;
+    let mut xref_reader = Reader::new(xref_data.as_ref());
+
+    let mut parse_subsection = |start: u32, num_elements: u32| -> Option<()> {
+        for i in 0..num_elements {
+            let f_type = if f1_len == 0 {
+                1
+            } else {
+                xref_stream_num(xref_reader.read_bytes(f1_len as usize)?)?
+            };
+
+            let obj_number = start.checked_add(i)?;
+            match f_type {
+                0 => {
+                    xref_reader.skip_bytes(f2_len as usize + f3_len as usize)?;
+                    // Any non-zero free entry may delete an older object: fall back to full open.
+                    if obj_number != 0 {
+                        return None;
+                    }
+                }
+                1 => {
+                    let entry_offset = if f2_len > 0 {
+                        xref_stream_num(xref_reader.read_bytes(f2_len as usize)?)? as usize
+                    } else {
+                        0
+                    };
+                    let gen_number = if f3_len > 0 {
+                        xref_stream_num(xref_reader.read_bytes(f3_len as usize)?)? as i32
+                    } else {
+                        0
+                    };
+
+                    let local_off = entry_offset.checked_sub(offset)?;
+                    if local_off >= update_bytes.len() {
+                        return None;
+                    }
+                    let id = ObjectIdentifier::new(obj_number, gen_number);
+                    let mut probe = Reader::new(&update_bytes[local_off..]);
+                    if probe.read_without_context::<ObjectIdentifier>() != Some(id) {
+                        return None;
+                    }
+                    delta_map.insert(id, EntryType::Normal(entry_offset));
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    };
+
+    if let Some(arr) = stream.dict().get::<Array<'_>>(INDEX) {
+        for (start, num_elements) in arr.iter::<(u32, u32)>() {
+            parse_subsection(start, num_elements)?;
+        }
+    } else {
+        parse_subsection(0, size)?;
+    }
+
+    Some((stream.dict().data(), prev))
+}
+
+pub(crate) fn same_raw_entry(a: &Dict<'_>, b: &Dict<'_>, key: &[u8]) -> bool {
+    match (a.get_raw::<Object<'_>>(key), b.get_raw::<Object<'_>>(key)) {
+        (Some(x), Some(y)) => same_raw_value(&x, &y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn same_dict_except(a: &Dict<'_>, b: &Dict<'_>, except: &[u8]) -> bool {
+    let entries_a: Vec<(Name<'_>, MaybeRef<Object<'_>>)> =
+        a.entries().filter(|(k, _)| k.as_ref() != except).collect();
+    let entries_b: Vec<(Name<'_>, MaybeRef<Object<'_>>)> =
+        b.entries().filter(|(k, _)| k.as_ref() != except).collect();
+    entries_a.len() == entries_b.len()
+        && entries_a
+            .iter()
+            .zip(&entries_b)
+            .all(|((ka, va), (kb, vb))| ka == kb && same_raw_value(va, vb))
+}
+
+fn same_raw_value(a: &MaybeRef<Object<'_>>, b: &MaybeRef<Object<'_>>) -> bool {
+    match (a, b) {
+        (MaybeRef::Ref(x), MaybeRef::Ref(y)) => x == y,
+        (MaybeRef::NotRef(x), MaybeRef::NotRef(y)) => match (x, y) {
+            (Object::Dict(x), Object::Dict(y)) => same_dict_except(x, y, b""),
+            (Object::Array(x), Object::Array(y)) => {
+                let (x, y): (Vec<_>, Vec<_>) = (x.raw_iter().collect(), y.raw_iter().collect());
+                x.len() == y.len() && x.iter().zip(&y).all(|(a, b)| same_raw_value(a, b))
+            }
+            (Object::Stream(_), _) | (_, Object::Stream(_)) => false,
+            (x, y) => x == y,
+        },
+        _ => false,
     }
 }
 

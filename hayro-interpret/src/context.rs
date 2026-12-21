@@ -123,6 +123,14 @@ impl<'a> Context<'a> {
         self.stack.save();
     }
 
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.settings
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     pub(crate) fn bbox(&self) -> Rect {
         self.bbox
             .last()
