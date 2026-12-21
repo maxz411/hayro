@@ -179,19 +179,17 @@ impl Update {
         }
         let r = appearance::rect(a);
         let [cr, cg, cb] = a.color.map(|v| num(f64::from(v.clamp(0.0, 1.0))));
-        let name = a
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("hayro-edit-{}", id.obj_number));
         let _ = write!(
             d,
-            "/Type /Annot /Subtype /{} /Rect {} /P {}\n/C [{cr} {cg} {cb}] /F {} /NM {}\n",
+            "/Type /Annot /Subtype /{} /Rect {} /P {}\n/C [{cr} {cg} {cb}] /F {}\n",
             a.kind.subtype(),
             rect(r),
             reference_str(page),
             a.flags,
-            text_string(&name),
         );
+        if let Some(name) = &a.name {
+            let _ = writeln!(d, "/NM {}", text_string(name));
+        }
         if let Some(m) = self.modified {
             let _ = writeln!(d, "/M {}", date(m));
         }

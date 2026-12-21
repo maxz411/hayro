@@ -110,7 +110,7 @@ pub struct Annotation {
     pub rect: Rect,
     /// Annotation flags, `/F`.
     pub flags: u32,
-    /// Unique name, `/NM`.
+    /// Unique name, `/NM`, written only when present.
     pub name: Option<String>,
 }
 
@@ -189,6 +189,12 @@ pub enum Edit {
         /// The annotation's object, from [`Found::object`].
         object: ObjectIdentifier,
     },
+}
+
+/// Whether `pdf` can take a layer: an update needs its trailer, so a file
+/// that is encrypted or only opened by repair can't.
+pub fn check(pdf: &Pdf) -> Result<(), Error> {
+    tail::read(pdf.data().as_ref()).map(|_| ())
 }
 
 /// A list of annotation edits over a PDF that is never modified.

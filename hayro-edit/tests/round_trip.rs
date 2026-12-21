@@ -237,9 +237,9 @@ fn replace_keeps_foreign_entries() {
         let all = found(&reopened);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].object, EXISTING);
-        // The rect follows the strokes; a missing /NM gets one.
+        // The rect follows the strokes; a missing /NM stays missing.
         changed.rect = all[0].annotation.rect;
-        changed.name = Some("hayro-edit-6".into());
+        assert_eq!(changed.name, None);
         assert_eq!(all[0].annotation, changed);
         assert!(all[0].has_appearance);
 
@@ -285,6 +285,7 @@ fn update_after_junk_still_opens() {
 #[test]
 fn errors() {
     let pdf = Pdf::new(base(false, Annots::Direct)).unwrap();
+    assert_eq!(hayro_edit::check(&pdf), Ok(()));
     assert_eq!(Layer::default().update(&pdf, 0, None), Ok(Vec::new()));
     let out_of_range = Layer {
         edits: vec![Edit::Remove {
@@ -316,6 +317,7 @@ fn errors() {
     let at = damaged.windows(7).position(|w| w == b"trailer").unwrap();
     damaged.truncate(at);
     let pdf = Pdf::new(damaged).unwrap();
+    assert_eq!(hayro_edit::check(&pdf), Err(Error::Damaged));
     assert_eq!(add_all(0).apply(&pdf, None), Err(Error::Damaged));
 }
 
