@@ -405,6 +405,15 @@ fn interpret_annotation<'a>(
         return;
     }
 
+    if crate::x_object::begin_oc(annot, context) {
+        let visible = context.ocg_state.is_visible();
+        context.ocg_state.end_marked_content();
+
+        if !visible {
+            return;
+        }
+    }
+
     if let Some(apx) = appearance_stream(annot).and_then(|o| FormXObject::new(&o)) {
         let Some(rect) = annot.get::<Rect>(RECT) else {
             return;
