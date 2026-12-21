@@ -38,6 +38,7 @@ mod appearance;
 mod read;
 mod syntax;
 mod tail;
+mod verify;
 mod write;
 
 use hayro_syntax::Pdf;
@@ -207,8 +208,10 @@ pub enum Edit {
     },
 }
 
-/// Whether `pdf` can take a layer: an update needs its trailer and
-/// cross-references, so a file `hayro` had to repair can't.
+/// Whether `pdf` can take a layer: whether an edit to any page saves. This
+/// is a dry run of a layer adding a mark to every page, through the same
+/// writer and the same postcondition as [`Layer::update`], so it gives the
+/// verdict a save would. A file `hayro` had to repair never can.
 ///
 /// An encrypted file takes a layer like any other, encrypted the way its
 /// `/Encrypt` prescribes. Whether its permissions allow annotating
@@ -232,6 +235,13 @@ impl Layer {
     /// saved file, which must be at least the length of `base`; bytes between
     /// the two are left to the caller. `modified` (Unix seconds) becomes the
     /// `/M` date of every annotation written. An empty layer gives no bytes.
+    ///
+    /// The update is returned only after `hayro` reads `base ++ update` back
+    /// as the base with exactly this layer's edits: the same trailer and
+    /// pages, every page unchanged but for `/Annots`, each edited page's
+    /// annotations as asked with appearances the renderer draws, and no other
+    /// object of the base resolving into the update. Otherwise it is
+    /// [`Error::Damaged`].
     pub fn update(
         &self,
         base: &Pdf,
@@ -261,7 +271,8 @@ impl Layer {
 pub enum Error {
     /// The trailer names an encryption `hayro` didn't open the file with.
     Encrypted,
-    /// The file has no usable trailer; `hayro` only opened it by repair.
+    /// The file has no usable trailer, `hayro` only opened it by repair, or
+    /// the update wouldn't read back as the base with the layer's edits.
     Damaged,
     /// The page index is out of range.
     PageOutOfRange(usize),

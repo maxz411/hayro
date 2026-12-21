@@ -264,6 +264,14 @@ impl XRef {
     ) -> Result<Self, XRefError> {
         // The trailer can only be resolved once the xref exists.
         let trailer_data = TrailerData::dummy();
+        let trailer = match input {
+            XRefInput::TrailerDictData(dict) => {
+                let start = (dict.as_ptr() as usize).wrapping_sub(data.as_ref().as_ptr() as usize);
+                let end = start.wrapping_add(dict.len());
+                (end <= data.as_ref().len() && start <= end).then_some(start..end)
+            }
+            XRefInput::RootRef(_) => None,
+        };
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
@@ -272,6 +280,7 @@ impl XRef {
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
             trailer_data,
+            trailer,
             password: password.clone(),
         })));
 
@@ -401,6 +410,38 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => false,
             Inner::Some(r) => r.map.get().repaired,
+        }
+    }
+
+    /// The newest trailer dictionary, or `None` when the cross-reference
+    /// data was rebuilt without one.
+    pub fn trailer(&self) -> Option<Dict<'_>> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let data = r.data.get().as_ref().get(r.trailer.clone()?)?;
+        Reader::new(data).read_with_context::<Dict<'_>>(&ReaderContext::new(self, false))
+    }
+
+    /// Where each object the cross-reference data indexes is stored.
+    pub fn locations(&self) -> Vec<(ObjectIdentifier, ObjectLocation)> {
+        match &self.0 {
+            Inner::Dummy => Vec::new(),
+            Inner::Some(r) => r
+                .map
+                .get()
+                .xref_map
+                .iter()
+                .map(|(id, entry)| {
+                    let location = match *entry {
+                        EntryType::Normal(offset) => ObjectLocation::Offset(offset),
+                        EntryType::ObjStream(stream, index) => {
+                            ObjectLocation::InStream { stream, index }
+                        }
+                    };
+                    (*id, location)
+                })
+                .collect(),
         }
     }
 
@@ -628,6 +669,20 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.read_without_context::<i32>()?.try_into().ok()
 }
 
+/// Where an object is stored, by the cross-reference data.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ObjectLocation {
+    /// At a byte offset of the file.
+    Offset(usize),
+    /// In an object stream.
+    InStream {
+        /// The object number of the object stream.
+        stream: u32,
+        /// The object's index in it.
+        index: u32,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EntryType {
     Normal(usize),
@@ -668,6 +723,8 @@ struct SomeRepr {
     has_ocgs: bool,
     password: Secret,
     trailer_data: TrailerData,
+    /// Where the newest trailer dictionary sits in the data.
+    trailer: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]

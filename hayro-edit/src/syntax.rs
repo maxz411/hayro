@@ -45,14 +45,16 @@ pub(crate) fn dict_entries(data: &[u8]) -> Option<Vec<RawEntry<'_>>> {
     r.at_end().then_some(out)
 }
 
-/// The items of an array's raw bytes, with its brackets (`[ ... ]`) or
-/// without them as `Array::data` gives them, or `None` when they don't
-/// account for the whole array.
-pub(crate) fn array_items(data: &[u8]) -> Option<Vec<&[u8]>> {
+/// The items of an array's raw bytes, with its brackets (`[ ... ]`) or,
+/// when not `bracketed`, without them as `Array::data` gives them; `None`
+/// when they don't account for the whole array.
+pub(crate) fn array_items(data: &[u8], bracketed: bool) -> Option<Vec<&[u8]>> {
     let mut r = Reader::new(data);
     let mut out = Vec::new();
     r.skip_white_spaces_and_comments();
-    let bracketed = r.forward_tag(b"[").is_some();
+    if bracketed {
+        r.forward_tag(b"[")?;
+    }
     loop {
         r.skip_white_spaces_and_comments();
         if bracketed && r.forward_tag(b"]").is_some() || !bracketed && r.at_end() {
@@ -205,14 +207,17 @@ mod tests {
         assert_eq!(e[1].value, b"[1 (x]) 2]");
         assert_eq!(e[2].key, b"C d");
         assert_eq!(
-            array_items(b"[1 0 R 2 0 R]").unwrap(),
+            array_items(b"[1 0 R 2 0 R]", true).unwrap(),
             [&b"1 0 R"[..], b"2 0 R"]
         );
         // A stray token means the entries don't cover the dictionary.
         assert!(dict_entries(b"<< /A 1 7 /B 2 >>").is_none());
         assert!(dict_entries(b"<< /A 1").is_none());
-        assert!(array_items(b"[1 0 R").is_none());
-        assert_eq!(array_items(b"1 0 R 2").unwrap(), [&b"1 0 R"[..], b"2"]);
-        assert!(array_items(b"1 0 R ]").is_none());
+        assert!(array_items(b"[1 0 R", true).is_none());
+        assert_eq!(
+            array_items(b"1 0 R 2", false).unwrap(),
+            [&b"1 0 R"[..], b"2"]
+        );
+        assert!(array_items(b"1 0 R ]", false).is_none());
     }
 }

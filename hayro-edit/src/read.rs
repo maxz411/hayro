@@ -78,14 +78,22 @@ fn painted(dict: &Dict<'_>) -> bool {
         && dict.get::<[f64; 4]>("Rect").is_some()
 }
 
+/// The annotation, unless it is a reply or flagged invisible, hidden or
+/// no-view, and whether its appearance is drawn.
 pub(crate) fn read(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
-    let kind = Kind::from_subtype(dict.get::<Name<'_>>("Subtype")?.as_ref())?;
     let flag_bits = dict.get::<u32>("F").unwrap_or(0);
     if dict.contains_key("IRT")
         || flag_bits & (flags::INVISIBLE | flags::HIDDEN | flags::NO_VIEW) != 0
     {
         return None;
     }
+    parse(dict)
+}
+
+/// Any annotation of a modelled kind, and whether its appearance is drawn.
+pub(crate) fn parse(dict: &Dict<'_>) -> Option<(Annotation, bool)> {
+    let kind = Kind::from_subtype(dict.get::<Name<'_>>("Subtype")?.as_ref())?;
+    let flag_bits = dict.get::<u32>("F").unwrap_or(0);
 
     let numbers = |key: &str| -> Vec<f64> {
         dict.get::<Array<'_>>(key)
