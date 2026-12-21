@@ -1,0 +1,268 @@
+/*!
+Non-destructive annotation edits for PDF files read with `hayro-syntax`.
+
+`hayro` never changes the bytes it opened. This crate keeps it that way: a
+[`Layer`] lists annotation edits, and [`Layer::update`] turns it into a PDF
+incremental update, bytes that go after the original file. Reading
+`original ++ update` with `hayro` then shows the edits, so what renders is
+exactly what a save writes.
+
+Every annotation the layer writes carries an appearance stream drawn from the
+[`Annotation`] model, so every reader shows the same thing.
+
+```no_run
+use hayro_edit::{Annotation, Edit, Kind, Layer};
+use hayro_syntax::Pdf;
+use kurbo::Point;
+
+let pdf = Pdf::new(std::fs::read("in.pdf").unwrap()).unwrap();
+let highlight = Annotation {
+    quads: vec![[
+        Point::new(72.0, 720.0),
+        Point::new(200.0, 720.0),
+        Point::new(72.0, 706.0),
+        Point::new(200.0, 706.0),
+    ]],
+    ..Annotation::new(Kind::Highlight, [1.0, 0.83, 0.0])
+};
+let layer = Layer {
+    edits: vec![Edit::Add { page: 0, annotation: highlight }],
+};
+std::fs::write("out.pdf", layer.apply(&pdf, None).unwrap()).unwrap();
+```
+*/
+
+#![forbid(unsafe_code)]
+
+mod appearance;
+mod read;
+mod syntax;
+mod tail;
+mod write;
+
+use hayro_syntax::Pdf;
+use hayro_syntax::object::ObjectIdentifier;
+use kurbo::{Point, Rect};
+
+pub use read::annotations;
+
+/// The annotation types this crate reads and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// `/Highlight`.
+    Highlight,
+    /// `/Underline`.
+    Underline,
+    /// `/StrikeOut`.
+    StrikeOut,
+    /// `/Ink`, freehand strokes.
+    Ink,
+    /// `/Text`, a sticky note.
+    Text,
+}
+
+impl Kind {
+    pub(crate) fn subtype(self) -> &'static str {
+        match self {
+            Self::Highlight => "Highlight",
+            Self::Underline => "Underline",
+            Self::StrikeOut => "StrikeOut",
+            Self::Ink => "Ink",
+            Self::Text => "Text",
+        }
+    }
+
+    pub(crate) fn from_subtype(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"Highlight" => Self::Highlight,
+            b"Underline" => Self::Underline,
+            b"StrikeOut" => Self::StrikeOut,
+            b"Ink" => Self::Ink,
+            b"Text" => Self::Text,
+            _ => return None,
+        })
+    }
+
+    /// Whether this is a text markup annotation, positioned by quads.
+    pub fn is_markup(self) -> bool {
+        matches!(self, Self::Highlight | Self::Underline | Self::StrikeOut)
+    }
+}
+
+/// An annotation, in the page's default user space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Annotation {
+    /// The annotation type.
+    pub kind: Kind,
+    /// RGB colour, `/C`.
+    pub color: [f32; 3],
+    /// `/QuadPoints` of a markup annotation: top-left, top-right, bottom-left
+    /// and bottom-right corners in reading direction.
+    pub quads: Vec<[Point; 4]>,
+    /// `/InkList` of an ink annotation: one list of points per stroke.
+    pub ink: Vec<Vec<Point>>,
+    /// Border width, `/BS /W`; the stroke width of ink.
+    pub width: f32,
+    /// `/Contents`: the note's text, or a comment on any other kind.
+    pub contents: String,
+    /// `/Rect`. Written as given for [`Kind::Text`]; derived from the
+    /// geometry for every other kind.
+    pub rect: Rect,
+    /// Annotation flags, `/F`.
+    pub flags: u32,
+    /// Unique name, `/NM`.
+    pub name: Option<String>,
+}
+
+impl Annotation {
+    /// An empty annotation of the given kind and colour, with the flags this
+    /// crate writes by default.
+    pub fn new(kind: Kind, color: [f32; 3]) -> Self {
+        Self {
+            kind,
+            color,
+            quads: Vec::new(),
+            ink: Vec::new(),
+            width: 1.0,
+            contents: String::new(),
+            rect: Rect::ZERO,
+            flags: if kind == Kind::Text {
+                flags::PRINT | flags::NO_ZOOM | flags::NO_ROTATE
+            } else {
+                flags::PRINT
+            },
+            name: None,
+        }
+    }
+}
+
+/// Annotation flag bits (`/F`).
+pub mod flags {
+    /// Not shown if no handler for the type is available.
+    pub const INVISIBLE: u32 = 1;
+    /// Never shown or printed.
+    pub const HIDDEN: u32 = 1 << 1;
+    /// Printed.
+    pub const PRINT: u32 = 1 << 2;
+    /// Doesn't scale with the page zoom.
+    pub const NO_ZOOM: u32 = 1 << 3;
+    /// Doesn't rotate with the page.
+    pub const NO_ROTATE: u32 = 1 << 4;
+    /// Not shown on screen.
+    pub const NO_VIEW: u32 = 1 << 5;
+}
+
+/// An annotation found on a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// The annotation's object.
+    pub object: ObjectIdentifier,
+    /// What it holds.
+    pub annotation: Annotation,
+    /// Whether it carries a normal appearance (`/AP /N`).
+    pub has_appearance: bool,
+}
+
+/// One annotation edit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    /// Add an annotation to a page.
+    Add {
+        /// Page index.
+        page: usize,
+        /// The new annotation.
+        annotation: Annotation,
+    },
+    /// Rewrite an existing annotation, keeping entries the model doesn't cover.
+    Replace {
+        /// Page index.
+        page: usize,
+        /// The annotation's object, from [`Found::object`].
+        object: ObjectIdentifier,
+        /// What it should hold.
+        annotation: Annotation,
+    },
+    /// Remove an annotation and its pop-up from a page.
+    Remove {
+        /// Page index.
+        page: usize,
+        /// The annotation's object, from [`Found::object`].
+        object: ObjectIdentifier,
+    },
+}
+
+/// A list of annotation edits over a PDF that is never modified.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layer {
+    /// The edits, applied in order.
+    pub edits: Vec<Edit>,
+}
+
+impl Layer {
+    /// The incremental update that applies this layer to `base`.
+    ///
+    /// The update is generated to start at absolute byte `offset` of the
+    /// saved file, which must be at least the length of `base`; bytes between
+    /// the two are left to the caller. `modified` (Unix seconds) becomes the
+    /// `/M` date of every annotation written. An empty layer gives no bytes.
+    pub fn update(
+        &self,
+        base: &Pdf,
+        offset: usize,
+        modified: Option<i64>,
+    ) -> Result<Vec<u8>, Error> {
+        if self.edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        if offset < base.data().as_ref().len() {
+            return Err(Error::OffsetInsideBase);
+        }
+        write::update(self, base, offset, modified)
+    }
+
+    /// `base`'s bytes followed by [`Layer::update`].
+    pub fn apply(&self, base: &Pdf, modified: Option<i64>) -> Result<Vec<u8>, Error> {
+        let mut out = base.data().as_ref().to_vec();
+        let update = self.update(base, out.len(), modified)?;
+        out.extend_from_slice(&update);
+        Ok(out)
+    }
+}
+
+/// Why a layer couldn't be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The file is encrypted.
+    Encrypted,
+    /// The file has no usable trailer; `hayro` only opened it by repair.
+    Damaged,
+    /// The page index is out of range.
+    PageOutOfRange(usize),
+    /// The object isn't an annotation on that page.
+    NotOnPage {
+        /// Page index.
+        page: usize,
+        /// The object.
+        object: ObjectIdentifier,
+    },
+    /// The update offset lies inside the base file.
+    OffsetInsideBase,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Encrypted => write!(f, "the PDF is encrypted"),
+            Self::Damaged => write!(f, "the PDF is damaged and has no usable trailer"),
+            Self::PageOutOfRange(page) => write!(f, "page {page} is out of range"),
+            Self::NotOnPage { page, object } => write!(
+                f,
+                "object {} {} is not an annotation on page {page}",
+                object.obj_number, object.gen_number
+            ),
+            Self::OffsetInsideBase => write!(f, "the update offset lies inside the base file"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}

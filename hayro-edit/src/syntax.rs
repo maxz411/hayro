@@ -1,0 +1,190 @@
+//! Raw PDF syntax: copying values byte for byte, text strings, numbers and dates.
+
+use hayro_syntax::object::{MaybeRef, Name, Object};
+use hayro_syntax::reader::{Reader, ReaderExt};
+
+/// A dictionary entry as written in the file.
+pub(crate) struct RawEntry<'a> {
+    /// The key, unescaped and without the slash.
+    pub(crate) key: Vec<u8>,
+    /// The key as written, with the slash.
+    pub(crate) raw_key: &'a [u8],
+    /// The value as written.
+    pub(crate) value: &'a [u8],
+}
+
+/// The entries of a dictionary's raw bytes (`<< ... >>`), in file order.
+pub(crate) fn dict_entries(data: &[u8]) -> Vec<RawEntry<'_>> {
+    let mut r = Reader::new(data);
+    let mut out = Vec::new();
+    r.skip_white_spaces_and_comments();
+    if r.forward_tag(b"<<").is_none() {
+        return out;
+    }
+    loop {
+        r.skip_white_spaces_and_comments();
+        if r.at_end() || r.forward_tag(b">>").is_some() {
+            break;
+        }
+        let Some(raw_key) = r.skip::<Name<'_>>(false) else {
+            break;
+        };
+        r.skip_white_spaces_and_comments();
+        let Some(value) = r.skip::<MaybeRef<Object<'_>>>(false) else {
+            break;
+        };
+        let key =
+            Name::new(&raw_key[1..]).map_or_else(|| raw_key[1..].to_vec(), |n| n.as_ref().to_vec());
+        out.push(RawEntry {
+            key,
+            raw_key,
+            value,
+        });
+    }
+    out
+}
+
+/// The items of an array's raw inner bytes, as written.
+pub(crate) fn array_items(data: &[u8]) -> Vec<&[u8]> {
+    let mut r = Reader::new(data);
+    let mut out = Vec::new();
+    r.skip_white_spaces_and_comments();
+    let _ = r.forward_tag(b"[");
+    loop {
+        r.skip_white_spaces_and_comments();
+        if r.at_end() || r.forward_tag(b"]").is_some() {
+            break;
+        }
+        let Some(item) = r.skip::<MaybeRef<Object<'_>>>(false) else {
+            break;
+        };
+        out.push(item);
+    }
+    out
+}
+
+/// A number with at most four decimals and no exponent.
+pub(crate) fn num(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let s = format!("{v:.4}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// A text string: a literal string when it is printable ASCII, otherwise
+/// UTF-16BE with a byte order mark.
+pub(crate) fn text_string(s: &str) -> String {
+    if s.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t')
+    {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for c in s.chars() {
+            match c {
+                '(' | ')' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push(')');
+        out
+    } else {
+        let mut out = String::from("<FEFF");
+        for unit in s.encode_utf16() {
+            out.push_str(&format!("{unit:04X}"));
+        }
+        out.push('>');
+        out
+    }
+}
+
+/// Decode a text string: UTF-16BE or UTF-8 with a byte order mark, otherwise
+/// `PDFDocEncoding`.
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        let units = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    } else if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else {
+        bytes.iter().map(|&b| pdf_doc_char(b)).collect()
+    }
+}
+
+fn pdf_doc_char(b: u8) -> char {
+    const LOW: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
+    const HIGH: [char; 32] = [
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '\u{fffd}',
+    ];
+    match b {
+        0x18..=0x1f => LOW[usize::from(b - 0x18)],
+        0x80..=0x9f => HIGH[usize::from(b - 0x80)],
+        0xa0 => '€',
+        _ => char::from(b),
+    }
+}
+
+/// A PDF date string in UTC for the given Unix time.
+pub(crate) fn date(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "(D:{year:04}{month:02}{day:02}{:02}{:02}{:02}Z)",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(0), "(D:19700101000000Z)");
+        assert_eq!(date(1_766_188_800), "(D:20251220000000Z)");
+    }
+
+    #[test]
+    fn text_strings() {
+        assert_eq!(text_string("a (b)"), "(a \\(b\\))");
+        assert_eq!(text_string("é"), "<FEFF00E9>");
+        assert_eq!(decode_text(&[0xfe, 0xff, 0x00, 0xe9]), "é");
+        assert_eq!(decode_text(b"\x8dhi\x8e"), "“hi”");
+    }
+
+    #[test]
+    fn entries() {
+        let d = b"<< /A 1 0 R /B [1 (x]) 2] /C#20d << /D /E >> >>";
+        let e = dict_entries(d);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].value, b"1 0 R");
+        assert_eq!(e[1].value, b"[1 (x]) 2]");
+        assert_eq!(e[2].key, b"C d");
+        assert_eq!(array_items(b"[1 0 R 2 0 R]"), [&b"1 0 R"[..], b"2 0 R"]);
+    }
+}

@@ -15,7 +15,8 @@ members = [
     "hayro-fuzz",
     "hayro-postscript",
     "hayro-cmap",
-    "hayro-font"
+    "hayro-font",
+    "hayro-edit"
 ]
 
 [workspace.package]
