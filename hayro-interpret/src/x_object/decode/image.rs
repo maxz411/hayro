@@ -31,7 +31,7 @@ pub(crate) fn decode_image_cropped(
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if u64::from(obj.width()) * u64::from(obj.height()) >= 131_072 {
         let dict = obj.stream.dict();
-        let has_smask_in_data = dict.get::<u8>(SMASK_IN_DATA) == Some(1);
+        let has_smask_in_data = matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2));
         if !has_smask_in_data
             && let Some(s_mask) = dict
                 .get::<Stream<'_>>(SMASK)
@@ -289,7 +289,9 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
         // Drop an invalid alpha channel so the image itself still renders (PDFJS-19611).
         let dict = self.obj.stream.dict();
 
-        if let Some(1) = dict.get::<u8>(SMASK_IN_DATA) {
+        let smask_in_data = dict.get::<u8>(SMASK_IN_DATA);
+
+        if let Some(1 | 2) = smask_in_data {
             let mut data = self
                 .ctx
                 .decoded
@@ -297,6 +299,10 @@ impl<'a, 'b> ImageDecoder<'a, 'b> {
                 .as_mut()
                 .and_then(|image| image.alpha.take())?;
             fix_image_length(&mut data, self.ctx.width, &mut self.ctx.height, 0, 1)?;
+
+            if smask_in_data == Some(2) {
+                unpremultiply(image, &data, &[0; 3]);
+            }
 
             Some(LumaData {
                 data,

@@ -146,7 +146,7 @@ fn estimate_decoded_image_bytes(img: &ImageXObject<'_>) -> Option<u64> {
         u64::from(mw).checked_mul(u64::from(mh))
     };
 
-    let mask_bytes = if dict.get::<u8>(SMASK_IN_DATA) == Some(1) {
+    let mask_bytes = if matches!(dict.get::<u8>(SMASK_IN_DATA), Some(1 | 2)) {
         if let Some(smask) = dict.get::<Stream<'_>>(SMASK) {
             // `resolve_matte` decodes `/SMask` ahead of `SMaskInData` when `/Matte` applies.
             mask_stream_bytes(&smask)?.max(pixels)
