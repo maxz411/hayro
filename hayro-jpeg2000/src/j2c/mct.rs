@@ -39,6 +39,22 @@ pub(crate) fn apply_inverse(
         (1_u32 << (component_infos[2].size_info.precision - 1)) as f32,
     ];
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if s0.container.len() >= CHUNK * 2 {
+        use rayon::prelude::*;
+        return (
+            s0.container.par_chunks_mut(CHUNK),
+            s1.container.par_chunks_mut(CHUNK),
+            s2.container.par_chunks_mut(CHUNK),
+        )
+            .into_par_iter()
+            .try_for_each(|(c0, c1, c2)| {
+                cancel.check()?;
+                apply_inner(transform, c0, c1, c2, offsets);
+                Ok(())
+            });
+    }
+
     for ((c0, c1), c2) in s0
         .container
         .chunks_mut(CHUNK)

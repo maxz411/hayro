@@ -17,22 +17,39 @@ pub(crate) fn decode(
     storage: &DecompositionStorage<'_>,
     strict: bool,
 ) -> Result<()> {
-    tile_ctx.bit_plane_decode_context.reset(
+    decode_with(
+        code_block,
+        sub_band_type,
+        total_bitplanes,
+        style,
+        &mut tile_ctx.bit_plane_decode_context,
+        &mut tile_ctx.bit_plane_decode_buffers,
+        storage,
+        strict,
+    )
+}
+
+pub(crate) fn decode_with(
+    code_block: &CodeBlock,
+    sub_band_type: SubBandType,
+    total_bitplanes: u8,
+    style: &CodeBlockStyle,
+    bp_ctx: &mut BitPlaneDecodeContext,
+    bp_buffers: &mut BitPlaneDecodeBuffers,
+    storage: &DecompositionStorage<'_>,
+    strict: bool,
+) -> Result<()> {
+    bp_ctx.reset(
         code_block,
         sub_band_type,
         style,
         total_bitplanes,
         strict,
     )?;
-    tile_ctx.bit_plane_decode_buffers.reset();
+    bp_buffers.reset();
 
-    decode_inner(
-        code_block,
-        storage,
-        &mut tile_ctx.bit_plane_decode_context,
-        &mut tile_ctx.bit_plane_decode_buffers,
-    )
-    .ok_or(DecodingError::CodeBlockDecodeFailure)?;
+    decode_inner(code_block, storage, bp_ctx, bp_buffers)
+        .ok_or(DecodingError::CodeBlockDecodeFailure)?;
 
     Ok(())
 }

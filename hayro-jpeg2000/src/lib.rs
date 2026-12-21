@@ -406,6 +406,29 @@ fn interleave_and_convert(
     {
         let scale = to_u8_scale(bit_depth);
         let max_len = max_len.min(buf.len() / num_components);
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if max_len >= CHUNK * 2 {
+            use rayon::prelude::*;
+            return buf[..max_len * num_components]
+                .par_chunks_mut(CHUNK * num_components)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out)| {
+                    cancel.check()?;
+                    let start = chunk_idx * CHUNK;
+                    let end = (start + CHUNK).min(max_len);
+                    let plane = |c: usize| &components[c].container[start..end];
+                    match num_components {
+                        1 => interleave_to_u8([plane(0)], scale, out),
+                        2 => interleave_to_u8([plane(0), plane(1)], scale, out),
+                        3 => interleave_to_u8([plane(0), plane(1), plane(2)], scale, out),
+                        4 => interleave_to_u8([plane(0), plane(1), plane(2), plane(3)], scale, out),
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                });
+        }
+
         let mut start = 0;
         while start < max_len {
             cancel.check()?;

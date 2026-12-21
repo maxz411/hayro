@@ -256,12 +256,30 @@ impl<'a> Page<'a> {
                 if let Some(stream) = self.inner.get::<Stream<'_>>(CONTENTS) {
                     convert_single(stream)
                 } else if let Some(array) = self.inner.get::<Array<'_>>(CONTENTS) {
-                    let streams = array.filter_iter::<Stream<'_>>().flat_map(convert_single);
+                    let stream_objs: Vec<Stream<'_>> = array.filter_iter::<Stream<'_>>().collect();
 
-                    let mut collected = vec![];
+                    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                    let decoded_streams: Vec<Vec<u8>> = if stream_objs.len() >= 2
+                        && stream_objs.iter().map(|s| s.raw_data().len()).sum::<usize>() >= 65_536
+                    {
+                        use rayon::prelude::*;
+                        stream_objs
+                            .par_iter()
+                            .filter_map(|s| s.decoded_data().ok().map(alloc::borrow::Cow::into_owned))
+                            .collect()
+                    } else {
+                        stream_objs.into_iter().filter_map(convert_single).collect()
+                    };
 
-                    for stream in streams {
-                        collected.extend(stream);
+                    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+                    let decoded_streams: Vec<Vec<u8>> =
+                        stream_objs.into_iter().filter_map(convert_single).collect();
+
+                    let total_len: usize = decoded_streams.iter().map(|s| s.len() + 1).sum();
+                    let mut collected = Vec::with_capacity(total_len);
+
+                    for stream in decoded_streams {
+                        collected.extend_from_slice(&stream);
                         // Streams must have at least one whitespace in-between.
                         collected.push(b' ');
                     }

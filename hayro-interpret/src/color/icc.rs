@@ -158,18 +158,45 @@ impl ICCProfile {
     ) -> Option<&Arc<dyn InPlaceTransformExecutor<u8> + Send + Sync>> {
         self.0.transform_in_place_u8.as_ref()
     }
+    pub(super) fn convert_single(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
+        self.transform_u8()?.transform(input, output).ok()?;
+        Some(())
+    }
 }
 
 impl ToRgb for ICCProfile {
     fn convert(&self, input: &[u8], output: &mut [u8]) -> Option<()> {
-        self.transform_u8()?.transform(input, output).ok()?;
+        let exec = self.transform_u8()?;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            let nc = self.0.number_components;
+            if nc > 0 && input.len() >= 32_768 * nc && input.len() / nc == output.len() / 3 {
+                use rayon::prelude::*;
+                const CHUNK_PX: usize = 16_384;
+                return input
+                    .par_chunks(CHUNK_PX * nc)
+                    .zip(output.par_chunks_mut(CHUNK_PX * 3))
+                    .try_for_each(|(i, o)| exec.transform(i, o).ok());
+            }
+        }
+
+        exec.transform(input, output).ok()?;
 
         Some(())
     }
 
     fn convert_in_place(&self, input: &mut [u8]) -> Option<()> {
         if !self.is_srgb() {
-            self.transform_in_place_u8()?.transform(input).ok()?;
+            let exec = self.transform_in_place_u8()?;
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if input.len() >= 32_768 * 3 && input.len().is_multiple_of(3) {
+                use rayon::prelude::*;
+                const CHUNK_PX: usize = 16_384;
+                return input
+                    .par_chunks_mut(CHUNK_PX * 3)
+                    .try_for_each(|chunk| exec.transform(chunk).ok());
+            }
+            exec.transform(input).ok()?;
         }
 
         Some(())
@@ -186,11 +213,15 @@ impl ToLuma for ICCProfile {
             return Some(());
         }
 
-        self.0
-            .transform_in_place_luma_u8
-            .as_ref()?
-            .transform(input)
-            .ok()?;
+        let exec = self.0.transform_in_place_luma_u8.as_ref()?;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if input.len() >= 65_536 {
+            use rayon::prelude::*;
+            return input
+                .par_chunks_mut(32_768)
+                .try_for_each(|chunk| exec.transform(chunk).ok());
+        }
+        exec.transform(input).ok()?;
 
         Some(())
     }

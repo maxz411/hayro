@@ -3,6 +3,8 @@ mod form;
 mod image;
 pub(crate) mod soft_mask;
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub(crate) use decode::DecodedImage;
 pub(crate) use form::FormXObject;
 pub(crate) use image::ImageXObject;
 

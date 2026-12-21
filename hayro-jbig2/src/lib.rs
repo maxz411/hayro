@@ -384,7 +384,16 @@ impl PageBitmap {
         let cancel = Cancel(self.cancel.as_ref());
         cancel.check()?;
         let width = self.width() as usize;
-        let len = width * self.height() as usize;
+        let height = self.height() as usize;
+        let len = width * height;
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if len >= 262_144 && height >= 64 {
+            let mut buf = vec![0xFF_u8; len];
+            self.store_black_u8(&mut buf, cancel)?;
+            return Ok(buf);
+        }
+
         let mut buf = Vec::with_capacity(len);
         let mask = row_mask(copy_work(self.width())) as usize;
         let full_words = width / 32;
@@ -444,11 +453,41 @@ impl PageBitmap {
         buf: &mut [u8],
         cancel: Cancel<'_>,
     ) -> core::result::Result<(), Cancelled> {
+        let width = self.width() as usize;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if buf.len() >= 262_144 && self.height() >= 64 {
+            use rayon::prelude::*;
+            let stride = self.bitmap.stride as usize;
+            const ROWS_PER_CHUNK: usize = 64;
+            return buf
+                .par_chunks_mut(width * ROWS_PER_CHUNK)
+                .enumerate()
+                .try_for_each(|(chunk_idx, out_chunk)| {
+                    cancel.check()?;
+                    let y0 = chunk_idx * ROWS_PER_CHUNK;
+                    for (dy, out) in out_chunk.chunks_exact_mut(width).enumerate() {
+                        let row =
+                            &self.bitmap.data[(y0 + dy) * stride..(y0 + dy + 1) * stride];
+                        for (&word, out) in row.iter().zip(out.chunks_mut(32)) {
+                            if word == 0 {
+                                out.fill(0xFF);
+                                continue;
+                            }
+                            for (byte, out) in word.to_be_bytes().into_iter().zip(out.chunks_mut(8))
+                            {
+                                out.copy_from_slice(&U8_PIXELS[byte as usize][..out.len()]);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+        }
+
         let mask = row_mask(copy_work(self.width())) as usize;
 
         for (y, (row, out)) in self
             .rows()
-            .zip(buf.chunks_exact_mut(self.width() as usize))
+            .zip(buf.chunks_exact_mut(width))
             .enumerate()
         {
             if y & mask == mask {

@@ -63,6 +63,9 @@ pub struct Context<'a> {
     nesting_depth: u32,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(crate) predecoded_images:
+        rustc_hash::FxHashMap<(u128, (u32, u32)), crate::x_object::DecodedImage>,
 }
 
 impl<'a> Context<'a> {
@@ -117,6 +120,8 @@ impl<'a> Context<'a> {
             nesting_depth,
             shape_paints: None,
             glyph_scratch: Vec::new(),
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            predecoded_images: rustc_hash::FxHashMap::default(),
         }
     }
 

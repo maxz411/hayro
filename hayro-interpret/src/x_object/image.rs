@@ -179,7 +179,25 @@ impl<'a> ImageXObject<'a> {
                 image_xobject: self.clone(),
             })
         } else {
-            Image::Raster(RasterImage(self.clone()))
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            let predecoded = if !context.predecoded_images.is_empty()
+                && self.transfer_function.is_none()
+            {
+                let (x, y) = crate::util::x_y_advances(&transform);
+                let tw = (x.length() * width).ceil() as u32;
+                let th = (y.length() * height).ceil() as u32;
+                context
+                    .predecoded_images
+                    .remove(&(self.cache_key(), (tw, th)))
+                    .map(|d| ((tw, th), d))
+            } else {
+                None
+            };
+            Image::Raster(RasterImage {
+                xobject: self.clone(),
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                predecoded: std::cell::RefCell::new(predecoded),
+            })
         };
 
         device.draw_image(

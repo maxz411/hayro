@@ -70,7 +70,12 @@ impl CacheKey for StencilImage<'_, '_> {
 }
 
 /// A raster image.
-pub struct RasterImage<'a>(pub(crate) ImageXObject<'a>);
+pub struct RasterImage<'a> {
+    pub(crate) xobject: ImageXObject<'a>,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pub(crate) predecoded:
+        std::cell::RefCell<Option<((u32, u32), crate::x_object::DecodedImage)>>,
+}
 
 impl RasterImage<'_> {
     /// Run `func` with the decoded RGB and alpha data, optionally hinting at the desired resolution.
@@ -79,7 +84,18 @@ impl RasterImage<'_> {
         func: impl FnOnce(ImageData, Option<LumaData>),
         target_dimension: Option<(u32, u32)>,
     ) {
-        if let Some(decoded) = self.0.decoded_image(target_dimension) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if let Some(td) = target_dimension
+            && let Some(decoded) = self
+                .predecoded
+                .borrow_mut()
+                .take_if(|(dim, _)| *dim == td)
+                .map(|(_, d)| d)
+        {
+            func(decoded.image, decoded.alpha);
+            return;
+        }
+        if let Some(decoded) = self.xobject.decoded_image(target_dimension) {
             func(decoded.image, decoded.alpha);
         }
     }
@@ -91,41 +107,55 @@ impl RasterImage<'_> {
         target_dimension: Option<(u32, u32)>,
         source_crop: Option<(u32, u32, u32, u32)>,
     ) {
-        if let Some((decoded, origin)) = self.0.decoded_image_cropped(target_dimension, source_crop) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if source_crop.is_none()
+            && let Some(td) = target_dimension
+            && let Some(decoded) = self
+                .predecoded
+                .borrow_mut()
+                .take_if(|(dim, _)| *dim == td)
+                .map(|(_, d)| d)
+        {
+            func(decoded.image, decoded.alpha, None);
+            return;
+        }
+        if let Some((decoded, origin)) =
+            self.xobject.decoded_image_cropped(target_dimension, source_crop)
+        {
             func(decoded.image, decoded.alpha, origin);
         }
     }
 
     #[doc(hidden)]
     pub fn has_mask(&self) -> bool {
-        self.0.has_mask()
+        self.xobject.has_mask()
     }
 
     /// Return the underlying image stream.
     pub fn stream(&self) -> &Stream<'_> {
-        self.0.stream()
+        self.xobject.stream()
     }
 
     // Hidden: clients should use the dimensions of the decoded data.
     #[doc(hidden)]
     pub fn width(&self) -> u32 {
-        self.0.width()
+        self.xobject.width()
     }
 
     #[doc(hidden)]
     pub fn height(&self) -> u32 {
-        self.0.height()
+        self.xobject.height()
     }
 
     #[doc(hidden)]
     pub fn has_transfer_function(&self) -> bool {
-        self.0.transfer_function.is_some()
+        self.xobject.transfer_function.is_some()
     }
 }
 
 impl CacheKey for RasterImage<'_> {
     fn cache_key(&self) -> u128 {
-        self.0.cache_key()
+        self.xobject.cache_key()
     }
 }
 

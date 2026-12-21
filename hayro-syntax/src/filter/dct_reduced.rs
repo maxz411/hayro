@@ -790,6 +790,122 @@ pub(crate) fn decode(
     let mcu_out_h = v_max * block_out;
 
     let mut out = vec![0_u8; out_w * out_h * num_comp];
+
+    // Parallel path for baseline JPEGs with restart markers (`DRI > 0`) aligned to MCU rows.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if restart_interval > 0
+        && (restart_interval as usize).is_multiple_of(mcus_x)
+        && mcus_x * mcus_y >= 1_024
+    {
+        let ri = restart_interval as usize;
+        let rows_per_iv = ri / mcus_x;
+        let expected_intervals = mcus_y.div_ceil(rows_per_iv);
+        if expected_intervals >= 2
+            && let Some(starts) = find_restart_intervals(data, scan_start, expected_intervals)
+        {
+            use rayon::prelude::*;
+            let out_rows_per_iv = rows_per_iv * mcu_out_h;
+            let chunk_bytes = out_rows_per_iv * out_w * num_comp;
+            let ok = out
+                .par_chunks_mut(chunk_bytes)
+                .enumerate()
+                .try_for_each(|(iv_idx, out_chunk)| -> Option<()> {
+                    let my_start = iv_idx * rows_per_iv;
+                    let my_end = (my_start + rows_per_iv).min(mcus_y);
+                    let mut br = BitReader::new(data, starts[iv_idx]);
+                    let mut dc_preds = [0_i32; 4];
+                    let mut comp_bufs = [[0_u8; 64]; 4];
+                    let mut blk4 = [0_u8; 16];
+                    let mut blk2 = [0_u8; 4];
+                    let chunk_h = out_chunk.len() / (out_w * num_comp);
+
+                    for my in my_start..my_end {
+                        let local_y = (my - my_start) * mcu_out_h;
+                        let rows_in_mcu = mcu_out_h.min(chunk_h - local_y);
+                        for mx in 0..mcus_x {
+                            for ci in 0..num_comp {
+                                let c = comps[ci];
+                                let ch = c.h_samp as usize;
+                                let cv = c.v_samp as usize;
+                                let plane_w = ch * block_out;
+                                let dc_t = &dc_tables[c.dc_id as usize];
+                                let ac_t = &ac_tables[c.ac_id as usize];
+                                let qt = &qtables[c.qt_id as usize];
+
+                                for by in 0..cv {
+                                    for bx in 0..ch {
+                                        if scale_div == 2 {
+                                            decode_block_4x4(
+                                                &mut br,
+                                                dc_t,
+                                                ac_t,
+                                                qt,
+                                                &mut dc_preds[ci],
+                                                &mut blk4,
+                                            )?;
+                                            for r in 0..4 {
+                                                let dst_off = (by * 4 + r) * plane_w + bx * 4;
+                                                comp_bufs[ci][dst_off..dst_off + 4]
+                                                    .copy_from_slice(&blk4[r * 4..r * 4 + 4]);
+                                            }
+                                        } else {
+                                            decode_block_2x2(
+                                                &mut br,
+                                                dc_t,
+                                                ac_t,
+                                                qt,
+                                                &mut dc_preds[ci],
+                                                &mut blk2,
+                                            )?;
+                                            for r in 0..2 {
+                                                let dst_off = (by * 2 + r) * plane_w + bx * 2;
+                                                comp_bufs[ci][dst_off..dst_off + 2]
+                                                    .copy_from_slice(&blk2[r * 2..r * 2 + 2]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let base_x = mx * mcu_out_w;
+                            let cols_in_mcu = mcu_out_w.min(out_w - base_x);
+                            write_mcu_pixels(
+                                out_chunk,
+                                out_w,
+                                local_y,
+                                base_x,
+                                rows_in_mcu,
+                                cols_in_mcu,
+                                num_comp,
+                                &comps,
+                                &comp_bufs,
+                                h_max,
+                                v_max,
+                                block_out,
+                                mcu_out_w,
+                                convert_ycbcr,
+                                convert_ycck,
+                            );
+                        }
+                    }
+                    Some(())
+                });
+            if ok.is_some() {
+                return Some(FilterResult {
+                    data: Cow::Owned(out),
+                    image_data: Some(ImageData {
+                        alpha: None,
+                        color_space: Some(out_cs),
+                        bits_per_component: 8,
+                        width: out_w as u32,
+                        height: out_h as u32,
+                    }),
+                });
+            }
+            out.fill(0);
+        }
+    }
+
     let mut br = BitReader::new(data, scan_start);
     let mut dc_preds = [0_i32; 4];
     let mut mcu_count = 0_u32;
@@ -842,100 +958,23 @@ pub(crate) fn decode(
 
             let base_x = mx * mcu_out_w;
             let cols_in_mcu = mcu_out_w.min(out_w - base_x);
-
-            match num_comp {
-                1 => {
-                    for y in 0..rows_in_mcu {
-                        let dst_off = (base_y + y) * out_w + base_x;
-                        let src_off = y * mcu_out_w;
-                        out[dst_off..dst_off + cols_in_mcu]
-                            .copy_from_slice(&comp_bufs[0][src_off..src_off + cols_in_mcu]);
-                    }
-                }
-                3 => {
-                    let h0 = comps[0].h_samp as usize;
-                    let v0 = comps[0].v_samp as usize;
-                    let h1 = comps[1].h_samp as usize;
-                    let v1 = comps[1].v_samp as usize;
-                    let h2 = comps[2].h_samp as usize;
-                    let v2 = comps[2].v_samp as usize;
-                    let sx0 = (h_max / h0).trailing_zeros();
-                    let sy0 = (v_max / v0).trailing_zeros();
-                    let sx1 = (h_max / h1).trailing_zeros();
-                    let sy1 = (v_max / v1).trailing_zeros();
-                    let sx2 = (h_max / h2).trailing_zeros();
-                    let sy2 = (v_max / v2).trailing_zeros();
-                    let w0 = h0 * block_out;
-                    let w1 = h1 * block_out;
-                    let w2 = h2 * block_out;
-
-                    for y in 0..rows_in_mcu {
-                        let row0 = (y >> sy0) * w0;
-                        let row1 = (y >> sy1) * w1;
-                        let row2 = (y >> sy2) * w2;
-                        let mut dst = ((base_y + y) * out_w + base_x) * 3;
-                        if convert_ycbcr {
-                            for x in 0..cols_in_mcu {
-                                let rgb = ycbcr_to_rgb(
-                                    comp_bufs[0][row0 + (x >> sx0)],
-                                    comp_bufs[1][row1 + (x >> sx1)],
-                                    comp_bufs[2][row2 + (x >> sx2)],
-                                );
-                                out[dst] = rgb[0];
-                                out[dst + 1] = rgb[1];
-                                out[dst + 2] = rgb[2];
-                                dst += 3;
-                            }
-                        } else {
-                            for x in 0..cols_in_mcu {
-                                out[dst] = comp_bufs[0][row0 + (x >> sx0)];
-                                out[dst + 1] = comp_bufs[1][row1 + (x >> sx1)];
-                                out[dst + 2] = comp_bufs[2][row2 + (x >> sx2)];
-                                dst += 3;
-                            }
-                        }
-                    }
-                }
-                4 => {
-                    let sx: [u32; 4] = core::array::from_fn(|i| {
-                        (h_max / comps[i].h_samp as usize).trailing_zeros()
-                    });
-                    let sy: [u32; 4] = core::array::from_fn(|i| {
-                        (v_max / comps[i].v_samp as usize).trailing_zeros()
-                    });
-                    let cw: [usize; 4] =
-                        core::array::from_fn(|i| comps[i].h_samp as usize * block_out);
-
-                    for y in 0..rows_in_mcu {
-                        let r0 = (y >> sy[0]) * cw[0];
-                        let r1 = (y >> sy[1]) * cw[1];
-                        let r2 = (y >> sy[2]) * cw[2];
-                        let r3 = (y >> sy[3]) * cw[3];
-                        let mut dst = ((base_y + y) * out_w + base_x) * 4;
-                        if convert_ycck {
-                            for x in 0..cols_in_mcu {
-                                let cmyk = ycck_to_cmyk(
-                                    comp_bufs[0][r0 + (x >> sx[0])],
-                                    comp_bufs[1][r1 + (x >> sx[1])],
-                                    comp_bufs[2][r2 + (x >> sx[2])],
-                                    comp_bufs[3][r3 + (x >> sx[3])],
-                                );
-                                out[dst..dst + 4].copy_from_slice(&cmyk);
-                                dst += 4;
-                            }
-                        } else {
-                            for x in 0..cols_in_mcu {
-                                out[dst] = comp_bufs[0][r0 + (x >> sx[0])];
-                                out[dst + 1] = comp_bufs[1][r1 + (x >> sx[1])];
-                                out[dst + 2] = comp_bufs[2][r2 + (x >> sx[2])];
-                                out[dst + 3] = comp_bufs[3][r3 + (x >> sx[3])];
-                                dst += 4;
-                            }
-                        }
-                    }
-                }
-                _ => unreachable!(),
-            }
+            write_mcu_pixels(
+                &mut out,
+                out_w,
+                base_y,
+                base_x,
+                rows_in_mcu,
+                cols_in_mcu,
+                num_comp,
+                &comps,
+                &comp_bufs,
+                h_max,
+                v_max,
+                block_out,
+                mcu_out_w,
+                convert_ycbcr,
+                convert_ycck,
+            );
         }
     }
 
@@ -949,4 +988,170 @@ pub(crate) fn decode(
             height: out_h as u32,
         }),
     })
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn find_restart_intervals(
+    data: &[u8],
+    scan_start: usize,
+    expected: usize,
+) -> Option<Vec<usize>> {
+    let mut starts = Vec::with_capacity(expected);
+    starts.push(scan_start);
+    let mut pos = scan_start;
+    let mut expected_rst = 0_u8;
+
+    while pos < data.len() {
+        #[cfg(feature = "unsafe")]
+        let next_ff = memchr::memchr(0xFF, &data[pos..]).map(|off| pos + off);
+        #[cfg(not(feature = "unsafe"))]
+        let next_ff = data[pos..].iter().position(|&b| b == 0xFF).map(|off| pos + off);
+
+        let Some(mut i) = next_ff else {
+            break;
+        };
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0x00 {
+            pos = i;
+            continue;
+        }
+        if (0xD0..=0xD7).contains(&marker) {
+            if (marker - 0xD0) != expected_rst {
+                return None;
+            }
+            expected_rst = (expected_rst + 1) & 7;
+            starts.push(i);
+            if starts.len() > expected {
+                return None;
+            }
+            pos = i;
+        } else {
+            // EOI (0xD9) or another marker ends the entropy-coded scan.
+            break;
+        }
+    }
+
+    if starts.len() == expected {
+        Some(starts)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn write_mcu_pixels(
+    out: &mut [u8],
+    out_w: usize,
+    base_y: usize,
+    base_x: usize,
+    rows_in_mcu: usize,
+    cols_in_mcu: usize,
+    num_comp: usize,
+    comps: &[CompSpec; 4],
+    comp_bufs: &[[u8; 64]; 4],
+    h_max: usize,
+    v_max: usize,
+    block_out: usize,
+    mcu_out_w: usize,
+    convert_ycbcr: bool,
+    convert_ycck: bool,
+) {
+    match num_comp {
+        1 => {
+            for y in 0..rows_in_mcu {
+                let dst_off = (base_y + y) * out_w + base_x;
+                let src_off = y * mcu_out_w;
+                out[dst_off..dst_off + cols_in_mcu]
+                    .copy_from_slice(&comp_bufs[0][src_off..src_off + cols_in_mcu]);
+            }
+        }
+        3 => {
+            let h0 = comps[0].h_samp as usize;
+            let v0 = comps[0].v_samp as usize;
+            let h1 = comps[1].h_samp as usize;
+            let v1 = comps[1].v_samp as usize;
+            let h2 = comps[2].h_samp as usize;
+            let v2 = comps[2].v_samp as usize;
+            let sx0 = (h_max / h0).trailing_zeros();
+            let sy0 = (v_max / v0).trailing_zeros();
+            let sx1 = (h_max / h1).trailing_zeros();
+            let sy1 = (v_max / v1).trailing_zeros();
+            let sx2 = (h_max / h2).trailing_zeros();
+            let sy2 = (v_max / v2).trailing_zeros();
+            let w0 = h0 * block_out;
+            let w1 = h1 * block_out;
+            let w2 = h2 * block_out;
+
+            for y in 0..rows_in_mcu {
+                let row0 = (y >> sy0) * w0;
+                let row1 = (y >> sy1) * w1;
+                let row2 = (y >> sy2) * w2;
+                let mut dst = ((base_y + y) * out_w + base_x) * 3;
+                if convert_ycbcr {
+                    for x in 0..cols_in_mcu {
+                        let rgb = ycbcr_to_rgb(
+                            comp_bufs[0][row0 + (x >> sx0)],
+                            comp_bufs[1][row1 + (x >> sx1)],
+                            comp_bufs[2][row2 + (x >> sx2)],
+                        );
+                        out[dst] = rgb[0];
+                        out[dst + 1] = rgb[1];
+                        out[dst + 2] = rgb[2];
+                        dst += 3;
+                    }
+                } else {
+                    for x in 0..cols_in_mcu {
+                        out[dst] = comp_bufs[0][row0 + (x >> sx0)];
+                        out[dst + 1] = comp_bufs[1][row1 + (x >> sx1)];
+                        out[dst + 2] = comp_bufs[2][row2 + (x >> sx2)];
+                        dst += 3;
+                    }
+                }
+            }
+        }
+        4 => {
+            let sx: [u32; 4] =
+                core::array::from_fn(|i| (h_max / comps[i].h_samp as usize).trailing_zeros());
+            let sy: [u32; 4] =
+                core::array::from_fn(|i| (v_max / comps[i].v_samp as usize).trailing_zeros());
+            let cw: [usize; 4] =
+                core::array::from_fn(|i| comps[i].h_samp as usize * block_out);
+
+            for y in 0..rows_in_mcu {
+                let r0 = (y >> sy[0]) * cw[0];
+                let r1 = (y >> sy[1]) * cw[1];
+                let r2 = (y >> sy[2]) * cw[2];
+                let r3 = (y >> sy[3]) * cw[3];
+                let mut dst = ((base_y + y) * out_w + base_x) * 4;
+                if convert_ycck {
+                    for x in 0..cols_in_mcu {
+                        let cmyk = ycck_to_cmyk(
+                            comp_bufs[0][r0 + (x >> sx[0])],
+                            comp_bufs[1][r1 + (x >> sx[1])],
+                            comp_bufs[2][r2 + (x >> sx[2])],
+                            comp_bufs[3][r3 + (x >> sx[3])],
+                        );
+                        out[dst..dst + 4].copy_from_slice(&cmyk);
+                        dst += 4;
+                    }
+                } else {
+                    for x in 0..cols_in_mcu {
+                        out[dst] = comp_bufs[0][r0 + (x >> sx[0])];
+                        out[dst + 1] = comp_bufs[1][r1 + (x >> sx[1])];
+                        out[dst + 2] = comp_bufs[2][r2 + (x >> sx[2])];
+                        out[dst + 3] = comp_bufs[3][r3 + (x >> sx[3])];
+                        dst += 4;
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
 }

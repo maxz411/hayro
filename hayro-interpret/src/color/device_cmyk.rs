@@ -15,8 +15,25 @@ impl ToRgb for DeviceCmyk {
             return None;
         }
 
-        let k_lut = &*K_ONLY_LUT;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if input.len() / 4 >= 32_768 {
+            use rayon::prelude::*;
+            const CHUNK_PX: usize = 16_384;
+            return input
+                .par_chunks(CHUNK_PX * 4)
+                .zip(output.par_chunks_mut(CHUNK_PX * 3))
+                .try_for_each(|(in_chunk, out_chunk)| Self::convert_chunk(in_chunk, out_chunk));
+        }
+
+        Self::convert_chunk(input, output)
+    }
+}
+
+impl DeviceCmyk {
+    fn convert_chunk(input: &[u8], output: &mut [u8]) -> Option<()> {
+        const BLOCK: usize = 8;
         let total_px = input.len() / 4;
+        let k_lut = &*K_ONLY_LUT;
         let mut i = 0_usize;
         let mut span_start = 0_usize;
         let mut prev_key = 0_u32;
@@ -36,7 +53,7 @@ impl ToRgb for DeviceCmyk {
 
             if diff == 0 {
                 if span_start < i {
-                    CMYK_TRANSFORM.convert(
+                    CMYK_TRANSFORM.convert_single(
                         &input[span_start * 4..i * 4],
                         &mut output[span_start * 3..i * 3],
                     )?;
@@ -50,7 +67,7 @@ impl ToRgb for DeviceCmyk {
                     r
                 } else {
                     let mut r = [0_u8; 3];
-                    CMYK_TRANSFORM.convert(&first.to_le_bytes(), &mut r)?;
+                    CMYK_TRANSFORM.convert_single(&first.to_le_bytes(), &mut r)?;
                     prev_key = first;
                     prev_rgb = r;
                     r
@@ -64,7 +81,7 @@ impl ToRgb for DeviceCmyk {
                 span_start = i;
             } else if or_cmy == 0 {
                 if span_start < i {
-                    CMYK_TRANSFORM.convert(
+                    CMYK_TRANSFORM.convert_single(
                         &input[span_start * 4..i * 4],
                         &mut output[span_start * 3..i * 3],
                     )?;
@@ -88,7 +105,7 @@ impl ToRgb for DeviceCmyk {
         }
 
         if span_start < total_px {
-            CMYK_TRANSFORM.convert(
+            CMYK_TRANSFORM.convert_single(
                 &input[span_start * 4..total_px * 4],
                 &mut output[span_start * 3..total_px * 3],
             )?;

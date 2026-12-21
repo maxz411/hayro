@@ -20,6 +20,10 @@ name = "tests"
 path = "tests/main.rs"
 harness = false
 
+[features]
+default = ["parallel"]
+parallel = ["hayro/parallel", "hayro-syntax/parallel", "hayro-jbig2/parallel", "hayro-jpeg2000/parallel"]
+
 [dependencies]
 hayro = { workspace = true, features = ["embed-cmaps"] }
 hayro-cmap = { workspace = true }

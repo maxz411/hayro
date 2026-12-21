@@ -582,6 +582,7 @@ dependencies = [
  "hayro-interpret",
  "kurbo",
  "pic-scale",
+ "rayon",
  "rustc-hash",
  "vello_cpu",
 ]
@@ -671,6 +672,7 @@ dependencies = [
  "image",
  "kurbo",
  "moxcms",
+ "rayon",
  "rustc-hash",
  "siphasher",
  "smallvec",
@@ -683,6 +685,7 @@ dependencies = [
  "fearless_simd",
  "hayro-ccitt",
  "image",
+ "rayon",
 ]
 
 [[package]]
@@ -693,6 +696,7 @@ dependencies = [
  "image",
  "moxcms",
  "png",
+ "rayon",
 ]
 
 [[package]]
@@ -724,6 +728,7 @@ dependencies = [
  "md5",
  "memchr",
  "miniz_oxide",
+ "rayon",
  "rustc-hash",
  "sha2",
  "smallvec",

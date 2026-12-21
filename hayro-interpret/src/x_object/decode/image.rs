@@ -25,6 +25,49 @@ pub(crate) fn decode_image_cropped(
     target_dimension: Option<(u32, u32)>,
     source_crop: Option<(u32, u32, u32, u32)>,
 ) -> Option<(DecodedImage, Option<(u32, u32)>)> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if u64::from(obj.width()) * u64::from(obj.height()) >= 131_072 {
+        let dict = obj.stream.dict();
+        let has_smask_in_data = dict.get::<u8>(SMASK_IN_DATA) == Some(1);
+        if !has_smask_in_data
+            && let Some(s_mask) = dict
+                .get::<Stream<'_>>(SMASK)
+                .or_else(|| dict.get::<Stream<'_>>(MASK))
+            && let Some(mask_obj) = ImageXObject::new_mask(&s_mask, &obj.warning_sink, &obj.cache)
+        {
+            type MainDecodeResult<'b> = (ImageData, DecodeContext<'b>, Option<(u32, u32)>);
+            let (main_res, mask_res) = rayon::join(
+                || -> Option<MainDecodeResult<'_>> {
+                    let mut decoder = ImageDecoder::new(obj, target_dimension, source_crop)?;
+                    let image = decoder.decode_image()?;
+                    Some((image, decoder.ctx, decoder.applied_crop_origin))
+                },
+                || decode_mask(&mask_obj, target_dimension).map(|decoded| decoded.luma),
+            );
+            let (mut image, ctx, applied_crop_origin) = main_res?;
+            if let Some(alpha) = mask_res {
+                if let Some(sm) = dict.get::<Stream<'_>>(SMASK)
+                    && let Some(matte) = sm.dict().get::<ColorComponents>(MATTE)
+                    && matte.len() == ctx.color_space.num_components() as usize
+                    && alpha.width == ctx.width
+                    && alpha.height == ctx.height
+                {
+                    let mut matte_rgb = [0_u8; 3];
+                    ctx.color_space.convert_values(&matte, &mut matte_rgb);
+                    unpremultiply(&mut image, &alpha.data, &matte_rgb);
+                }
+                return Some((
+                    DecodedImage {
+                        image,
+                        alpha: Some(alpha),
+                    },
+                    applied_crop_origin,
+                ));
+            }
+            return Some((DecodedImage { image, alpha: None }, applied_crop_origin));
+        }
+    }
+
     let mut decoder = ImageDecoder::new(obj, target_dimension, source_crop)?;
     let image = decoder.decode()?;
     Some((image, decoder.applied_crop_origin))

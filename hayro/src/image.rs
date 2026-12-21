@@ -1062,6 +1062,19 @@ impl<S: Simd> Splat4thExt for u8x32<S> {
 fn pack_rgb_opaque(rgb: &[u8]) -> Vec<u8> {
     let chunks = rgb.as_chunks::<3>().0;
     let mut out = vec![0; chunks.len() * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if chunks.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb.par_chunks(CHUNK_PX * 3))
+            .for_each(|(dst_c, src_c)| {
+                for (dst, src) in dst_c.as_chunks_mut::<4>().0.iter_mut().zip(src_c.as_chunks::<3>().0) {
+                    *dst = [src[0], src[1], src[2], 255];
+                }
+            });
+        return out;
+    }
     for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(chunks) {
         *dst = [src[0], src[1], src[2], 255];
     }
@@ -1072,6 +1085,26 @@ fn pack_rgb_alpha(rgb: &[u8], alpha: &[u8]) -> Vec<u8> {
     let chunks = rgb.as_chunks::<3>().0;
     let len = chunks.len().min(alpha.len());
     let mut out = vec![0; len * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if len >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb[..len * 3].par_chunks(CHUNK_PX * 3))
+            .zip(alpha[..len].par_chunks(CHUNK_PX))
+            .for_each(|((dst_c, src_c), alp_c)| {
+                for ((dst, src), &a) in dst_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src_c.as_chunks::<3>().0)
+                    .zip(alp_c)
+                {
+                    *dst = [src[0], src[1], src[2], a];
+                }
+            });
+        return out;
+    }
     for ((dst, src), &a) in out
         .as_chunks_mut::<4>()
         .0
@@ -1263,13 +1296,44 @@ fn downscale_with_alpha<const N: usize>(
             let p0 = sy0 * src_width as usize;
             let p1 = sy1 * src_width as usize;
             premultiply_with_alpha::<N>(level, &mut color[p0 * N..p1 * N], &alpha[p0..p1]);
-            let resized_color = plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh);
-            let resized_alpha = plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh);
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            let (resized_color, resized_alpha) = if ow * oh >= 65_536 {
+                rayon::join(
+                    || plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                    || plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+                )
+            } else {
+                (
+                    plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                    plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+                )
+            };
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            let (resized_color, resized_alpha) = (
+                plan.resample_subrect::<N>(level, &color, dx0, dy0, ow, oh),
+                plan.resample_subrect::<1>(level, &alpha, dx0, dy0, ow, oh),
+            );
             return (pack_premult_rgba::<N>(&resized_color, &resized_alpha), subrect);
         }
         premultiply_with_alpha::<N>(level, &mut color, &alpha);
-        let resized_color = plan.resample::<N>(level, &color);
-        let resized_alpha = plan.resample::<1>(level, &alpha);
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let (resized_color, resized_alpha) =
+            if (new_width as usize) * (new_height as usize) >= 65_536 {
+                rayon::join(
+                    || plan.resample::<N>(level, &color),
+                    || plan.resample::<1>(level, &alpha),
+                )
+            } else {
+                (
+                    plan.resample::<N>(level, &color),
+                    plan.resample::<1>(level, &alpha),
+                )
+            };
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let (resized_color, resized_alpha) = (
+            plan.resample::<N>(level, &color),
+            plan.resample::<1>(level, &alpha),
+        );
         return (pack_premult_rgba::<N>(&resized_color, &resized_alpha), None);
     }
 
@@ -1310,6 +1374,30 @@ fn downscale_with_alpha<const N: usize>(
 
 fn pack_premult_rgba<const N: usize>(color: &[u8], alpha: &[u8]) -> Vec<u8> {
     let mut out = vec![0; alpha.len() * 4];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if alpha.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 32_768;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(color.par_chunks(CHUNK_PX * N))
+            .zip(alpha.par_chunks(CHUNK_PX))
+            .for_each(|((out_c, col_c), alp_c)| {
+                for ((dst, pixel), &a) in out_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(col_c.as_chunks::<N>().0)
+                    .zip(alp_c)
+                {
+                    *dst = match pixel.as_slice() {
+                        [g] => [*g, *g, *g, a],
+                        [r, g, b] => [*r, *g, *b, a],
+                        _ => unreachable!(),
+                    };
+                }
+            });
+        return out;
+    }
     for ((dst, pixel), &a) in out
         .as_chunks_mut::<4>()
         .0
@@ -1327,6 +1415,20 @@ fn pack_premult_rgba<const N: usize>(color: &[u8], alpha: &[u8]) -> Vec<u8> {
 }
 
 fn premultiply_with_alpha<const N: usize>(level: Level, color: &mut [u8], alpha: &[u8]) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if alpha.len() >= 131_072 {
+        use rayon::prelude::*;
+        const CHUNK_PX: usize = 65_536;
+        color
+            .par_chunks_mut(CHUNK_PX * N)
+            .zip(alpha.par_chunks(CHUNK_PX))
+            .for_each(|(c, a)| premultiply_with_alpha_chunk::<N>(level, c, a));
+        return;
+    }
+    premultiply_with_alpha_chunk::<N>(level, color, alpha);
+}
+
+fn premultiply_with_alpha_chunk<const N: usize>(level: Level, color: &mut [u8], alpha: &[u8]) {
     let simd_pixels = alpha.len() / 32 * 32;
     let (simd_color, tail_color) = color.split_at_mut(simd_pixels * N);
     let (simd_alpha, tail_alpha) = alpha.split_at(simd_pixels);
@@ -1403,6 +1505,18 @@ fn premultiply_with_alpha<const N: usize>(level: Level, color: &mut [u8], alpha:
 }
 
 fn premultiply_rgba(level: Level, data: &mut [u8]) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if data.len() >= 131_072 * 4 {
+        use rayon::prelude::*;
+        const CHUNK_BYTES: usize = 65_536 * 4;
+        data.par_chunks_mut(CHUNK_BYTES)
+            .for_each(|chunk| premultiply_rgba_chunk(level, chunk));
+        return;
+    }
+    premultiply_rgba_chunk(level, data);
+}
+
+fn premultiply_rgba_chunk(level: Level, data: &mut [u8]) {
     let simd_len = data.len() / 32 * 32;
     let (simd_data, tail) = data.split_at_mut(simd_len);
 

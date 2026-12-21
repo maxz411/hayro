@@ -285,6 +285,31 @@ impl FastDownscalePlan {
         // Horizontal-only path (no vertical resampling).
         if matches!(self.vert, AxisPlan::Identity) {
             let h_src = &src[dy0 * src_stride..dy1 * src_stride];
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if out_w * out_h >= 65_536 && out_h >= 16 {
+                use rayon::prelude::*;
+                let strip_h = if N == 1 { 16 } else { 4 };
+                out.par_chunks_mut(dst_stride * strip_h)
+                    .enumerate()
+                    .for_each(|(strip_idx, out_chunk)| {
+                        let y = strip_idx * strip_h;
+                        let h = out_chunk.len() / dst_stride;
+                        let src_chunk = &h_src[y * src_stride..(y + h) * src_stride];
+                        fearless_simd::dispatch!(level, simd => {
+                            run_horiz_simd::<_, N>(
+                                simd,
+                                src_chunk,
+                                src_stride,
+                                out_chunk,
+                                dst_stride,
+                                &self.horiz,
+                                dx0,
+                                dx1,
+                            );
+                        });
+                    });
+                return out;
+            }
             fearless_simd::dispatch!(level, simd => {
                 run_horiz_simd::<_, N>(simd, h_src, src_stride, &mut out, dst_stride, &self.horiz, dx0, dx1);
             });
@@ -294,6 +319,72 @@ impl FastDownscalePlan {
         // L1-tiled vertical -> horizontal: process `strip_h` rows at a time so the intermediate
         // buffer stays hot in L1D cache instead of allocating tens of MB.
         let strip_h = if N == 1 { 16 } else { 4 };
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if out_w * out_h >= 131_072 && out_h >= strip_h * 4 {
+            use rayon::prelude::*;
+            let threads = rayon::current_num_threads().max(1);
+            let rows_per_task = (out_h / (threads * 2))
+                .max(strip_h)
+                .div_ceil(strip_h)
+                * strip_h;
+            out.par_chunks_mut(dst_stride * rows_per_task)
+                .enumerate()
+                .for_each_init(
+                    || vec![0_u8; src_stride * strip_h],
+                    |strip, (task_idx, out_block)| {
+                        let y_base = task_idx * rows_per_task;
+                        let block_h = out_block.len() / dst_stride;
+                        let mut y = 0_usize;
+                        while y < block_h {
+                            let h = (block_h - y).min(strip_h);
+                            let v_out = &mut strip[..h * src_stride];
+                            let out_chunk =
+                                &mut out_block[y * dst_stride..(y + h) * dst_stride];
+                            fearless_simd::dispatch!(level, simd => {
+                                match &self.vert {
+                                    AxisPlan::Fixed4(v_taps) => {
+                                        vertical_fixed4_simd(
+                                            simd,
+                                            src,
+                                            src_stride,
+                                            v_out,
+                                            &v_taps[dy0 + y_base + y..dy0 + y_base + y + h],
+                                        );
+                                    }
+                                    AxisPlan::General {
+                                        spans: v_spans,
+                                        weights: v_weights,
+                                    } => {
+                                        vertical_general_simd(
+                                            simd,
+                                            src,
+                                            src_stride,
+                                            v_out,
+                                            &v_spans[dy0 + y_base + y..dy0 + y_base + y + h],
+                                            v_weights,
+                                        );
+                                    }
+                                    AxisPlan::Identity => unreachable!(),
+                                }
+                                run_horiz_simd::<_, N>(
+                                    simd,
+                                    v_out,
+                                    src_stride,
+                                    out_chunk,
+                                    dst_stride,
+                                    &self.horiz,
+                                    dx0,
+                                    dx1,
+                                );
+                            });
+                            y += h;
+                        }
+                    },
+                );
+            return out;
+        }
+
         let mut strip = vec![0_u8; src_stride * strip_h.min(out_h)];
 
         fearless_simd::dispatch!(level, simd => {

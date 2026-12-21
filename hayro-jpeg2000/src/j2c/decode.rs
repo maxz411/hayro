@@ -34,6 +34,63 @@ pub(crate) fn decode<'a>(
 
     let mut sign_shift_applied = alloc::vec![false; header.component_infos.len()];
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if tiles.len() >= 2
+        && (header.size_data.image_width() as usize * header.size_data.image_height() as usize)
+            >= 131_072
+    {
+        use rayon::prelude::*;
+
+        let decoded_tiles = tiles
+            .par_iter()
+            .map_init(
+                || (DecompositionStorage::default(), TileDecodeContext::default()),
+                |(storage, tile_ctx), tile| {
+                    cancel.check()?;
+                    let progression_iterator = progression_iterator(tile, header)?;
+                    decode_tile_detached(tile, header, progression_iterator, tile_ctx, storage, cancel)
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        let sample_count =
+            header.size_data.image_width() as usize * header.size_data.image_height() as usize;
+
+        for (tile, mut tile_outputs) in tiles.iter().zip(decoded_tiles) {
+            for (idx, component_info) in header.component_infos.iter().enumerate() {
+                store_output(
+                    tile,
+                    header,
+                    &mut tile_outputs[idx],
+                    &mut ctx.channel_data[idx],
+                    component_info,
+                    false,
+                    sample_count,
+                    cancel,
+                )?;
+            }
+        }
+    } else {
+        for tile in &tiles {
+            cancel.check()?;
+
+            let progression_iterator = progression_iterator(tile, header)?;
+
+            decode_tile(
+                tile,
+                header,
+                progression_iterator,
+                &mut ctx.tile_decode_context,
+                &mut ctx.channel_data,
+                &mut ctx.storage,
+                single_tile,
+                &mut sign_shift_applied,
+                cancel,
+            )?;
+        }
+    }
+
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     for tile in &tiles {
         cancel.check()?;
 
@@ -139,12 +196,89 @@ fn decode_tile<'a, 'b>(
     let sample_count =
         header.size_data.image_width() as usize * header.size_data.image_height() as usize;
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if header.component_infos.len() >= 2 && sample_count >= 131_072 {
+        use rayon::prelude::*;
+
+        let storage_ref: &DecompositionStorage<'a> = storage;
+        return channel_data
+            .par_iter_mut()
+            .zip(header.component_infos.par_iter())
+            .zip(sign_shift_applied.par_iter_mut())
+            .enumerate()
+            .try_for_each(|(idx, ((ch, component_info), shifted_out))| {
+                cancel.check()?;
+                let count = storage_ref.tile_decompositions[idx].coefficient_count;
+                let mut coeffs = alloc::vec![0.0_f32; count];
+                let mut local_ctx = TileDecodeContext::default();
+                decode_component_tile_bit_planes_into(
+                    idx,
+                    tile,
+                    &mut local_ctx,
+                    storage_ref,
+                    &mut coeffs,
+                    header,
+                    cancel,
+                )?;
+                let can_fuse_shift = single_tile
+                    && !tile.mct
+                    && component_info.size_info.horizontal_resolution == 1
+                    && component_info.size_info.vertical_resolution == 1
+                    && tile.rect.x0 <= header.size_data.image_area_x_offset
+                    && tile.rect.y0 <= header.size_data.image_area_y_offset
+                    && tile.rect.x1 >= header.size_data.reference_grid_width
+                    && tile.rect.y1 >= header.size_data.reference_grid_height;
+                let final_offset = if can_fuse_shift {
+                    (1_u32 << (component_info.size_info.precision - 1)) as f32
+                } else {
+                    0.0
+                };
+                let shifted = idwt::apply(
+                    storage_ref,
+                    &coeffs,
+                    &mut local_ctx,
+                    idx,
+                    header,
+                    component_info.wavelet_transform(),
+                    final_offset,
+                    cancel,
+                )?;
+                store_output(
+                    tile,
+                    header,
+                    &mut local_ctx.idwt_output,
+                    ch,
+                    component_info,
+                    single_tile,
+                    sample_count,
+                    cancel,
+                )?;
+                if shifted {
+                    *shifted_out = true;
+                }
+                Ok(())
+            });
+    }
+
     for (idx, component_info) in header.component_infos.iter().enumerate() {
         cancel.check()?;
 
         let count = storage.tile_decompositions[idx].coefficient_count;
-        storage.coefficients[..count].fill(0.0);
-        decode_component_tile_bit_planes(idx, tile, tile_ctx, storage, header, cancel)?;
+        let mut coeffs = core::mem::take(&mut storage.coefficients);
+        coeffs[..count].fill(0.0);
+        let res = decode_component_tile_bit_planes_into(
+            idx,
+            tile,
+            tile_ctx,
+            storage,
+            &mut coeffs[..count],
+            header,
+            cancel,
+        );
+        if let Err(e) = res {
+            storage.coefficients = coeffs;
+            return Err(e);
+        }
         let can_fuse_shift = single_tile
             && !tile.mct
             && component_info.size_info.horizontal_resolution == 1
@@ -158,20 +292,23 @@ fn decode_tile<'a, 'b>(
         } else {
             0.0
         };
-        let shifted = idwt::apply(
+        let idwt_res = idwt::apply(
             storage,
+            &coeffs,
             tile_ctx,
             idx,
             header,
             component_info.wavelet_transform(),
             final_offset,
             cancel,
-        )?;
+        );
+        storage.coefficients = coeffs;
+        let shifted = idwt_res?;
         // MCT is deferred until all tiles are stored so IDWT buffers can be reused per component.
-        store(
+        store_output(
             tile,
             header,
-            tile_ctx,
+            &mut tile_ctx.idwt_output,
             &mut channel_data[idx],
             component_info,
             single_tile,
@@ -184,6 +321,56 @@ fn decode_tile<'a, 'b>(
     }
 
     Ok(())
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn decode_tile_detached<'a>(
+    tile: &Tile<'a>,
+    header: &Header,
+    progression_iterator: Box<dyn Iterator<Item = ProgressionData> + '_>,
+    tile_ctx: &mut TileDecodeContext,
+    storage: &mut DecompositionStorage<'a>,
+    cancel: Cancel<'_>,
+) -> Result<Vec<IDWTOutput>> {
+    storage.reset();
+    build::build(tile, storage, header.skipped_resolution_levels, cancel)?;
+    segment::parse(tile, progression_iterator, header, storage, cancel)?;
+
+    let mut outputs = Vec::with_capacity(header.component_infos.len());
+    for (idx, component_info) in header.component_infos.iter().enumerate() {
+        cancel.check()?;
+        let count = storage.tile_decompositions[idx].coefficient_count;
+        let mut coeffs = core::mem::take(&mut storage.coefficients);
+        coeffs[..count].fill(0.0);
+        let res = decode_component_tile_bit_planes_into(
+            idx,
+            tile,
+            tile_ctx,
+            storage,
+            &mut coeffs[..count],
+            header,
+            cancel,
+        );
+        if let Err(e) = res {
+            storage.coefficients = coeffs;
+            return Err(e);
+        }
+        let idwt_res = idwt::apply(
+            storage,
+            &coeffs,
+            tile_ctx,
+            idx,
+            header,
+            component_info.wavelet_transform(),
+            0.0,
+            cancel,
+        );
+        storage.coefficients = coeffs;
+        idwt_res?;
+        outputs.push(core::mem::take(&mut tile_ctx.idwt_output));
+    }
+
+    Ok(outputs)
 }
 
 #[derive(Clone)]
@@ -284,18 +471,187 @@ impl TileDecodeContext {
     fn reset(&mut self) {}
 }
 
-fn decode_component_tile_bit_planes<'a>(
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct CodeBlockJob {
+    sub_band_idx: usize,
+    code_block_idx: usize,
+    dequantization_step: f32,
+    num_bitplanes: u8,
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct DecodedCodeBlock {
+    sub_band_idx: usize,
+    x_offset: usize,
+    y_offset: usize,
+    width: usize,
+    values: Vec<f32>,
+}
+
+fn sub_band_params(
+    sub_band: &SubBand,
+    resolution: u8,
+    component_info: &ComponentInfo,
+) -> Result<(f32, u8)> {
+    let quantised =
+        component_info.quantization_info.quantization_style != QuantizationStyle::NoQuantization;
+    let dequantization_step = if !quantised {
+        1.0
+    } else {
+        let (exponent, mantissa) =
+            component_info.exponent_mantissa(sub_band.sub_band_type, resolution)?;
+
+        let r_b = {
+            let log_gain = match sub_band.sub_band_type {
+                SubBandType::LowLow => 0,
+                SubBandType::LowHigh => 1,
+                SubBandType::HighLow => 1,
+                SubBandType::HighHigh => 2,
+            };
+
+            component_info.size_info.precision as u16 + log_gain
+        };
+
+        crate::math::pow2i(r_b as i32 - exponent as i32) * (1.0 + (mantissa as f32) / 2048.0)
+    };
+
+    let (exponent, _) = component_info.exponent_mantissa(sub_band.sub_band_type, resolution)?;
+    let num_bitplanes = (component_info.quantization_info.guard_bits as u16)
+        .checked_add(exponent)
+        .and_then(|x| x.checked_sub(1))
+        .and_then(|x| x.checked_add(component_info.roi_shift as u16))
+        .ok_or(DecodingError::InvalidBitplaneCount)?;
+
+    if num_bitplanes > MAX_BITPLANE_COUNT as u16 {
+        bail!(DecodingError::TooManyBitplanes);
+    }
+
+    Ok((dequantization_step, num_bitplanes as u8))
+}
+
+fn decode_component_tile_bit_planes_into<'a>(
     component_idx: usize,
     tile: &Tile<'a>,
     tile_ctx: &mut TileDecodeContext,
-    storage: &mut DecompositionStorage<'a>,
+    storage: &DecompositionStorage<'a>,
+    coeffs: &mut [f32],
     header: &Header,
     cancel: Cancel<'_>,
 ) -> Result<()> {
     let component_info = &tile.component_infos[component_idx];
+    let tile_composition = &storage.tile_decompositions[component_idx];
+    let num_res = component_info.num_resolution_levels() - header.skipped_resolution_levels;
 
-    for resolution in 0..component_info.num_resolution_levels() - header.skipped_resolution_levels {
-        let tile_composition = &storage.tile_decompositions[component_idx];
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+
+        let mut jobs: Vec<CodeBlockJob> = Vec::new();
+        let mut total_passes: usize = 0;
+
+        for resolution in 0..num_res {
+            for sub_band_idx in tile_composition.sub_band_iter(resolution, &storage.decompositions)
+            {
+                let sub_band = &storage.sub_bands[sub_band_idx];
+                let (dequantization_step, num_bitplanes) =
+                    sub_band_params(sub_band, resolution, component_info)?;
+                for precinct_idx in sub_band.precincts.clone() {
+                    let precinct = &storage.precincts[precinct_idx];
+                    for code_block_idx in precinct.code_blocks.clone() {
+                        let cb = &storage.code_blocks[code_block_idx];
+                        if cb.number_of_coding_passes == 0
+                            && (!header.strict || cb.missing_bit_planes <= num_bitplanes)
+                        {
+                            continue;
+                        }
+                        total_passes += cb.number_of_coding_passes as usize;
+                        jobs.push(CodeBlockJob {
+                            sub_band_idx,
+                            code_block_idx,
+                            dequantization_step,
+                            num_bitplanes,
+                        });
+                    }
+                }
+            }
+        }
+
+        if jobs.len() >= 4 && total_passes >= 32 {
+            let irreversible =
+                component_info.wavelet_transform() == WaveletTransform::Irreversible97;
+            let roi_shift = component_info.roi_shift;
+            let style = &component_info.coding_style.parameters.code_block_style;
+
+            let decoded_blocks = jobs
+                .par_iter()
+                .map_init(
+                    || (BitPlaneDecodeContext::default(), BitPlaneDecodeBuffers::default()),
+                    |(bp_ctx, bp_buffers), job| -> Result<DecodedCodeBlock> {
+                        cancel.check()?;
+                        let sub_band = &storage.sub_bands[job.sub_band_idx];
+                        let cb = &storage.code_blocks[job.code_block_idx];
+                        bitplane::decode_with(
+                            cb,
+                            sub_band.sub_band_type,
+                            job.num_bitplanes,
+                            style,
+                            bp_ctx,
+                            bp_buffers,
+                            storage,
+                            header.strict,
+                        )?;
+                        let w = cb.rect.width() as usize;
+                        let h = cb.rect.height() as usize;
+                        let mut values = alloc::vec![0.0_f32; w * h];
+                        let step = job.dequantization_step;
+                        if roi_shift == 0 {
+                            for (row_idx, (c_row, s_row)) in bp_ctx.coefficient_rows().enumerate() {
+                                let out_row = &mut values[row_idx * w..(row_idx + 1) * w];
+                                for ((out, c), s) in out_row.iter_mut().zip(c_row).zip(s_row) {
+                                    if !c.is_zero() {
+                                        *out = c.reconstructed_no_roi(s, irreversible) * step;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (row_idx, (c_row, s_row)) in bp_ctx.coefficient_rows().enumerate() {
+                                let out_row = &mut values[row_idx * w..(row_idx + 1) * w];
+                                for ((out, c), s) in out_row.iter_mut().zip(c_row).zip(s_row) {
+                                    if !c.is_zero() {
+                                        *out = c.reconstructed(s, irreversible, roi_shift) * step;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(DecodedCodeBlock {
+                            sub_band_idx: job.sub_band_idx,
+                            x_offset: (cb.rect.x0 - sub_band.rect.x0) as usize,
+                            y_offset: (cb.rect.y0 - sub_band.rect.y0) as usize,
+                            width: w,
+                            values,
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+
+            for block in decoded_blocks {
+                let sub_band = &storage.sub_bands[block.sub_band_idx];
+                let sub_width = sub_band.rect.width() as usize;
+                let base_store = &mut coeffs[sub_band.coefficients.clone()];
+                let mut base_idx = block.y_offset * sub_width + block.x_offset;
+                if block.width > 0 {
+                    for src_row in block.values.chunks_exact(block.width) {
+                        base_store[base_idx..base_idx + block.width].copy_from_slice(src_row);
+                        base_idx += sub_width;
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+    }
+
+    for resolution in 0..num_res {
         let sub_band_iter = tile_composition.sub_band_iter(resolution, &storage.decompositions);
 
         for sub_band_idx in sub_band_iter {
@@ -305,6 +661,7 @@ fn decode_component_tile_bit_planes<'a>(
                 component_info,
                 tile_ctx,
                 storage,
+                coeffs,
                 header,
                 cancel,
             )?;
@@ -319,51 +676,15 @@ fn decode_sub_band_bitplanes(
     resolution: u8,
     component_info: &ComponentInfo,
     tile_ctx: &mut TileDecodeContext,
-    storage: &mut DecompositionStorage<'_>,
+    storage: &DecompositionStorage<'_>,
+    coeffs: &mut [f32],
     header: &Header,
     cancel: Cancel<'_>,
 ) -> Result<()> {
     let sub_band = &storage.sub_bands[sub_band_idx];
-
-    let quantised =
-        component_info.quantization_info.quantization_style != QuantizationStyle::NoQuantization;
     let irreversible = component_info.wavelet_transform() == WaveletTransform::Irreversible97;
-    let dequantization_step = {
-        if !quantised {
-            1.0
-        } else {
-            let (exponent, mantissa) =
-                component_info.exponent_mantissa(sub_band.sub_band_type, resolution)?;
-
-            let r_b = {
-                let log_gain = match sub_band.sub_band_type {
-                    SubBandType::LowLow => 0,
-                    SubBandType::LowHigh => 1,
-                    SubBandType::HighLow => 1,
-                    SubBandType::HighHigh => 2,
-                };
-
-                component_info.size_info.precision as u16 + log_gain
-            };
-
-            crate::math::pow2i(r_b as i32 - exponent as i32) * (1.0 + (mantissa as f32) / 2048.0)
-        }
-    };
-
-    let num_bitplanes = {
-        let (exponent, _) = component_info.exponent_mantissa(sub_band.sub_band_type, resolution)?;
-        let num_bitplanes = (component_info.quantization_info.guard_bits as u16)
-            .checked_add(exponent)
-            .and_then(|x| x.checked_sub(1))
-            .and_then(|x| x.checked_add(component_info.roi_shift as u16))
-            .ok_or(DecodingError::InvalidBitplaneCount)?;
-
-        if num_bitplanes > MAX_BITPLANE_COUNT as u16 {
-            bail!(DecodingError::TooManyBitplanes);
-        }
-
-        num_bitplanes as u8
-    };
+    let (dequantization_step, num_bitplanes) =
+        sub_band_params(sub_band, resolution, component_info)?;
 
     for precinct in sub_band
         .precincts
@@ -398,7 +719,7 @@ fn decode_sub_band_bitplanes(
             let sub_width = sub_band.rect.width() as usize;
             let roi_shift = component_info.roi_shift;
 
-            let base_store = &mut storage.coefficients[sub_band.coefficients.clone()];
+            let base_store = &mut coeffs[sub_band.coefficients.clone()];
             let mut base_idx = (y_offset as usize) * sub_width + x_offset as usize;
 
             if roi_shift == 0 {
@@ -467,6 +788,25 @@ fn apply_sign_shift(
         cancel.check()?;
 
         let offset = (1_u32 << (component_info.size_info.precision - 1)) as f32;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if channel.container.len() >= crate::cancel::CHUNK * 2 {
+            use rayon::prelude::*;
+            channel
+                .container
+                .par_chunks_mut(crate::cancel::CHUNK)
+                .try_for_each(|slice| -> Result<()> {
+                    cancel.check()?;
+                    dispatch!(Level::new(), simd => {
+                        let offset_v = f32x8::splat(simd, offset);
+                        for chunk in slice.as_chunks_mut::<8>().0 {
+                            let v = f32x8::from_slice(simd, chunk);
+                            (v + offset_v).store(chunk);
+                        }
+                    });
+                    Ok(())
+                })?;
+            continue;
+        }
         dispatch!(Level::new(), simd => {
             let offset_v = f32x8::splat(simd, offset);
             for chunk in channel.container.as_chunks_mut::<8>().0 {
@@ -480,17 +820,16 @@ fn apply_sign_shift(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn store<'a>(
+fn store_output<'a>(
     tile: &'a Tile<'a>,
     header: &Header,
-    tile_ctx: &mut TileDecodeContext,
+    idwt_output: &mut IDWTOutput,
     channel_data: &mut ComponentData,
     component_info: &ComponentInfo,
     single_tile: bool,
     sample_count: usize,
     cancel: Cancel<'_>,
 ) -> Result<bool> {
-    let idwt_output = &mut tile_ctx.idwt_output;
 
     let component_tile = ComponentTile::new(tile, component_info);
     let resolution_tile = ResolutionTile::new(

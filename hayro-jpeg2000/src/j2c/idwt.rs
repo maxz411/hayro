@@ -30,6 +30,7 @@ struct IDWTTempOutput {
 
 pub(crate) fn apply(
     storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
     tile_ctx: &mut TileDecodeContext,
     component_idx: usize,
     header: &Header,
@@ -62,7 +63,7 @@ pub(crate) fn apply(
         output.coefficients.clear();
         output
             .coefficients
-            .extend_from_slice(&storage.coefficients[ll_sub_band.coefficients.clone()]);
+            .extend_from_slice(&sub_band_coefficients[ll_sub_band.coefficients.clone()]);
 
         output.rect = ll_sub_band.rect;
 
@@ -92,7 +93,7 @@ pub(crate) fn apply(
     let last_idx = decompositions.len() - 1;
 
     let (mut temp_output, mut offset_applied) = filter_2d(
-        IDWTInput::from_sub_band(ll_sub_band, storage),
+        IDWTInput::from_sub_band(ll_sub_band, sub_band_coefficients),
         if use_scratch {
             scratch_buf
         } else {
@@ -101,6 +102,7 @@ pub(crate) fn apply(
         &decompositions[0],
         transform,
         storage,
+        sub_band_coefficients,
         if last_idx == 0 { final_offset } else { 0.0 },
         cancel,
     )?;
@@ -116,6 +118,7 @@ pub(crate) fn apply(
                 decomposition,
                 transform,
                 storage,
+                sub_band_coefficients,
                 step_offset,
                 cancel,
             )?
@@ -126,6 +129,7 @@ pub(crate) fn apply(
                 decomposition,
                 transform,
                 storage,
+                sub_band_coefficients,
                 step_offset,
                 cancel,
             )?
@@ -144,9 +148,9 @@ struct IDWTInput<'a> {
 }
 
 impl<'a> IDWTInput<'a> {
-    fn from_sub_band(sub_band: &'a SubBand, storage: &'a DecompositionStorage<'_>) -> Self {
+    fn from_sub_band(sub_band: &'a SubBand, sub_band_coefficients: &'a [f32]) -> Self {
         IDWTInput {
-            coefficients: &storage.coefficients[sub_band.coefficients.clone()],
+            coefficients: &sub_band_coefficients[sub_band.coefficients.clone()],
         }
     }
 
@@ -161,11 +165,38 @@ fn filter_2d(
     decomposition: &Decomposition,
     transform: WaveletTransform,
     storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
     final_offset: f32,
     cancel: Cancel<'_>,
 ) -> Result<(IDWTTempOutput, bool)> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let width = decomposition.rect.width() as usize;
+        let height = decomposition.rect.height() as usize;
+        if width * height >= 262_144 && height >= 256 {
+            assert!(coefficients.capacity() >= width * height);
+            cancel.resize(coefficients, width * height)?;
+            filter_fused_2d_parallel(
+                input,
+                coefficients,
+                decomposition,
+                transform,
+                storage,
+                sub_band_coefficients,
+                final_offset,
+                cancel,
+            )?;
+            return Ok((
+                IDWTTempOutput {
+                    rect: decomposition.rect,
+                },
+                final_offset != 0.0,
+            ));
+        }
+    }
+
     let applied = dispatch!(Level::new(), simd => {
-        filter_2d_inner(simd, input, coefficients, decomposition, transform, storage, final_offset, cancel)
+        filter_2d_inner(simd, input, coefficients, decomposition, transform, storage, sub_band_coefficients, final_offset, cancel)
     })?;
 
     Ok((
@@ -184,6 +215,7 @@ fn filter_2d_inner<S: Simd>(
     decomposition: &Decomposition,
     transform: WaveletTransform,
     storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
     final_offset: f32,
     cancel: Cancel<'_>,
 ) -> Result<bool> {
@@ -207,6 +239,7 @@ fn filter_2d_inner<S: Simd>(
             decomposition,
             transform,
             storage,
+            sub_band_coefficients,
             cancel,
         )?;
         filter_vertical(simd, coefficients, decomposition.rect, transform, cancel)?;
@@ -220,6 +253,7 @@ fn filter_2d_inner<S: Simd>(
         decomposition,
         transform,
         storage,
+        sub_band_coefficients,
         final_offset,
         cancel,
     )?;
@@ -234,6 +268,7 @@ fn interleave_and_filter_horizontal<S: Simd>(
     decomposition: &Decomposition,
     transform: WaveletTransform,
     storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
     cancel: Cancel<'_>,
 ) -> Result<()> {
     let IntRect {
@@ -247,7 +282,7 @@ fn interleave_and_filter_horizontal<S: Simd>(
     let ll = input.coefficients;
     let [hl, lh, hh] = decomposition
         .sub_bands
-        .map(|idx| &storage.coefficients[storage.sub_bands[idx].coefficients.clone()]);
+        .map(|idx| &sub_band_coefficients[storage.sub_bands[idx].coefficients.clone()]);
 
     let num_low = (u1.div_ceil(2) - u0.div_ceil(2)) as usize;
     let num_high = (u1 / 2 - u0 / 2) as usize;
@@ -486,6 +521,101 @@ fn interleave_row<S: Simd>(simd: S, first: &[f32], second: &[f32], output: &mut 
     }
 }
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn filter_fused_2d_parallel(
+    input: IDWTInput<'_>,
+    coefficients: &mut [f32],
+    decomposition: &Decomposition,
+    transform: WaveletTransform,
+    storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
+    final_offset: f32,
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    let IntRect {
+        x0: u0,
+        x1: u1,
+        y0: v0,
+        ..
+    } = decomposition.rect;
+    let width = decomposition.rect.width() as usize;
+    let height = decomposition.rect.height() as usize;
+    let low_first = v0.is_multiple_of(2);
+    let h_low_first = u0.is_multiple_of(2);
+
+    let ll = input.coefficients;
+    let [hl, lh, hh] = decomposition
+        .sub_bands
+        .map(|idx| &sub_band_coefficients[storage.sub_bands[idx].coefficients.clone()]);
+
+    let num_low = (u1.div_ceil(2) - u0.div_ceil(2)) as usize;
+    let num_high = (u1 / 2 - u0 / 2) as usize;
+    let halo = match transform {
+        WaveletTransform::Reversible53 => 3_usize,
+        WaveletTransform::Irreversible97 => 5_usize,
+    };
+    const BAND_ROWS: usize = 128;
+
+    coefficients
+        .par_chunks_mut(BAND_ROWS * width)
+        .enumerate()
+        .try_for_each_init(
+            || {
+                (
+                    HorizontalFilter::new(transform, h_low_first, num_low, num_high),
+                    Vec::<f32>::new(),
+                )
+            },
+            |(hfilter, band_buf), (band_idx, out_band)| {
+                let y0 = band_idx * BAND_ROWS;
+                let out_rows = out_band.len() / width;
+                let y1 = y0 + out_rows;
+                let r_start = y0.saturating_sub(halo);
+                let r_end = (y1 + halo).min(height);
+                let band_h = r_end - r_start;
+                let band_low_first = r_start.is_multiple_of(2) == low_first;
+                let (low_v0, high_v0) = if low_first {
+                    (r_start.div_ceil(2), r_start / 2)
+                } else {
+                    (r_start / 2, r_start.div_ceil(2))
+                };
+
+                let needed = band_h * width;
+                if band_buf.len() < needed {
+                    band_buf.resize(needed, 0.0);
+                }
+                let buf = &mut band_buf[..needed];
+
+                dispatch!(Level::new(), simd => {
+                    filter_fused_2d_core(
+                        simd,
+                        hfilter,
+                        buf,
+                        width,
+                        band_h,
+                        band_low_first,
+                        num_low,
+                        num_high,
+                        &ll[low_v0 * num_low..],
+                        &hl[low_v0 * num_high..],
+                        &lh[high_v0 * num_low..],
+                        &hh[high_v0 * num_high..],
+                        transform,
+                        final_offset,
+                        cancel,
+                    )
+                })?;
+
+                let copy_start = (y0 - r_start) * width;
+                out_band.copy_from_slice(&buf[copy_start..copy_start + out_rows * width]);
+                Ok(())
+            },
+        )
+}
+
 #[inline(always)]
 fn filter_fused_2d<S: Simd>(
     simd: S,
@@ -494,6 +624,7 @@ fn filter_fused_2d<S: Simd>(
     decomposition: &Decomposition,
     transform: WaveletTransform,
     storage: &DecompositionStorage<'_>,
+    sub_band_coefficients: &[f32],
     final_offset: f32,
     cancel: Cancel<'_>,
 ) -> Result<()> {
@@ -510,11 +641,50 @@ fn filter_fused_2d<S: Simd>(
     let ll = input.coefficients;
     let [hl, lh, hh] = decomposition
         .sub_bands
-        .map(|idx| &storage.coefficients[storage.sub_bands[idx].coefficients.clone()]);
+        .map(|idx| &sub_band_coefficients[storage.sub_bands[idx].coefficients.clone()]);
 
     let num_low = (u1.div_ceil(2) - u0.div_ceil(2)) as usize;
     let num_high = (u1 / 2 - u0 / 2) as usize;
     let mut hfilter = HorizontalFilter::new(transform, u0.is_multiple_of(2), num_low, num_high);
+
+    filter_fused_2d_core(
+        simd,
+        &mut hfilter,
+        coefficients,
+        width,
+        height,
+        low_first,
+        num_low,
+        num_high,
+        ll,
+        hl,
+        lh,
+        hh,
+        transform,
+        final_offset,
+        cancel,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn filter_fused_2d_core<S: Simd>(
+    simd: S,
+    hfilter: &mut HorizontalFilter,
+    coefficients: &mut [f32],
+    width: usize,
+    height: usize,
+    low_first: bool,
+    num_low: usize,
+    num_high: usize,
+    ll: &[f32],
+    hl: &[f32],
+    lh: &[f32],
+    hh: &[f32],
+    transform: WaveletTransform,
+    final_offset: f32,
+    cancel: Cancel<'_>,
+) -> Result<()> {
 
     #[inline(always)]
     fn is_low_row(r: usize, low_first: bool) -> bool {

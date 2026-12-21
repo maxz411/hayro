@@ -103,6 +103,9 @@ pub fn interpret_page<'a>(
     let render_content = context.settings.render_content;
 
     if render_content.contains(RenderContent::PAGE) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        predecode_page_images(page, resources, context);
+
         interpret(page.typed_operations(), resources, context, device);
     }
 
@@ -113,6 +116,124 @@ pub fn interpret_page<'a>(
             interpret_annotation(&annot, resources, context, device);
         }
     }
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn predecode_page_images<'a>(
+    page: &Page<'a>,
+    resources: &Resources<'a>,
+    context: &mut Context<'a>,
+) {
+    use crate::CacheKey;
+    use crate::convert::convert_transform;
+    use crate::util::x_y_advances;
+    use hayro_syntax::object::dict::keys::{IM, IMAGE, IMAGE_MASK, SUBTYPE, TR, TR2};
+    use rayon::prelude::*;
+    use std::ops::Deref;
+
+    if resources.x_objects.len() < 2 {
+        return;
+    }
+    let Some(raw_stream) = page.page_stream() else {
+        return;
+    };
+    if raw_stream.len() > 262_144 {
+        return;
+    }
+    // Skip if any ExtGState defines a transfer function that could alter image decoding.
+    for (name, _) in resources.ext_g_states.entries() {
+        if let Some(gs) = resources.ext_g_states.get::<Dict<'_>>(name)
+            && (gs.contains_key(TR) || gs.contains_key(TR2))
+        {
+            return;
+        }
+    }
+
+    let page_bbox = context.bbox();
+    let mut ctm = context.ctm();
+    let mut ctm_stack: Vec<Affine> = Vec::with_capacity(16);
+    let mut seen = rustc_hash::FxHashSet::<(u128, (u32, u32))>::default();
+    let mut jobs: Vec<(u128, (u32, u32), ImageXObject<'a>)> = Vec::new();
+    let mut total_pixels: u64 = 0;
+
+    let mut ops = page.typed_operations();
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => {
+                ctm_stack.push(ctm);
+            }
+            TypedInstruction::RestoreState(_) => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
+            TypedInstruction::Transform(t) => {
+                ctm *= convert_transform(t);
+            }
+            TypedInstruction::XObject(x) => {
+                let Some(stream) = resources.get_x_object(x.0) else {
+                    continue;
+                };
+                let dict = stream.dict();
+                let is_image = dict
+                    .get::<Name<'_>>(SUBTYPE)
+                    .is_some_and(|n| n.deref() == IMAGE);
+                if !is_image {
+                    continue;
+                }
+                let is_stencil = dict
+                    .get::<bool>(IM)
+                    .or_else(|| dict.get::<bool>(IMAGE_MASK))
+                    .unwrap_or(false);
+                if is_stencil {
+                    continue;
+                }
+                let warning_sink = context.settings.warning_sink.clone();
+                let object_cache = context.interpreter_cache.object_cache.clone();
+                let Some(img) = ImageXObject::new(
+                    &stream,
+                    |cs_name| context.get_color_space(resources, cs_name),
+                    &warning_sink,
+                    &object_cache,
+                    None,
+                ) else {
+                    continue;
+                };
+                let w = img.width() as f64;
+                let h = img.height() as f64;
+                let img_transform =
+                    ctm * Affine::new([1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0]);
+                let bbox = img_transform.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w, h));
+                if !bbox.overlaps(page_bbox) {
+                    continue;
+                }
+                let (xa, ya) = x_y_advances(&img_transform);
+                let tw = (xa.length() * w).ceil() as u32;
+                let th = (ya.length() * h).ceil() as u32;
+                let key = (img.cache_key(), (tw, th));
+                if seen.insert(key) {
+                    total_pixels =
+                        total_pixels.saturating_add(u64::from(img.width()) * u64::from(img.height()));
+                    jobs.push((key.0, key.1, img));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if jobs.len() < 2 || total_pixels < 131_072 {
+        return;
+    }
+
+    let decoded: Vec<_> = jobs
+        .into_par_iter()
+        .filter_map(|(cache_key, td, img)| {
+            let dec = img.decoded_image(Some(td))?;
+            Some(((cache_key, td), dec))
+        })
+        .collect();
+
+    context.predecoded_images.extend(decoded);
 }
 
 fn interpret_annotation<'a>(

@@ -362,6 +362,15 @@ impl ToRgb for DeviceN {
             }
             Some(())
         } else if (2..=4).contains(&nc) && input.len() / nc >= 1_024 {
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if input.len() / nc >= 32_768 && input.len() / nc == output.len() / 3 {
+                use rayon::prelude::*;
+                const CHUNK_PX: usize = 16_384;
+                return input
+                    .par_chunks(CHUNK_PX * nc)
+                    .zip(output.par_chunks_mut(CHUNK_PX * 3))
+                    .try_for_each(|(i, o)| self.convert_cached_rgb(i, o));
+            }
             self.convert_cached_rgb(input, output)
         } else {
             self.convert_inner(input, output)
