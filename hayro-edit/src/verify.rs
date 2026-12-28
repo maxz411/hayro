@@ -8,8 +8,9 @@
 //! can't be saved wrongly: whatever the writer did, the reread file has to
 //! agree with the base everywhere the layer didn't ask for a change.
 
+use crate::form::{VALUE, form};
 use crate::read::parse;
-use crate::{Annotation, Error, appearance, read};
+use crate::{Annotation, Control, Error, OFF, appearance, read};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier};
 use hayro_syntax::xref::ObjectLocation;
@@ -41,6 +42,8 @@ pub struct Expected {
     pub(crate) written: BTreeMap<ObjectIdentifier, Annotation>,
     /// The edit that wrote each annotation.
     pub(crate) edits: BTreeMap<ObjectIdentifier, usize>,
+    /// The value of each filled field.
+    pub(crate) filled: BTreeMap<ObjectIdentifier, Vec<String>>,
 }
 
 impl Expected {
@@ -101,7 +104,10 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
     // The base objects the update rewrote: anything else of the base's must
     // still resolve where it did.
     let rewritten = rewritten(base, saved, base_len);
-    let mut allowed = BTreeSet::new();
+    let Some(mut allowed) = filled(base, saved, &expected.filled) else {
+        return false;
+    };
+    let fields = allowed.clone();
 
     let (old_pages, new_pages) = (base.pages(), saved.pages());
     if old_pages.len() != new_pages.len() {
@@ -120,7 +126,7 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
             continue;
         };
         allowed.extend(id);
-        let same_page = same_dict_except(old.raw(), new.raw(), b"Annots")
+        let same_page = same_dict_except(old.raw(), new.raw(), &[b"Annots"])
             && corners(old.media_box()) == corners(new.media_box())
             && corners(old.crop_box()) == corners(new.crop_box())
             && old.initial_transform(false) == new.initial_transform(false);
@@ -135,6 +141,7 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
                 Item::Kept(i) => {
                     if let Some(MaybeRef::Ref(r)) = old_items.get(*i)
                         && rewritten.contains(&ObjectIdentifier::from(*r))
+                        && !fields.contains(&ObjectIdentifier::from(*r))
                     {
                         return false;
                     }
@@ -147,6 +154,46 @@ fn check(base: &Pdf, saved: &Pdf, base_len: usize, expected: &Expected) -> bool 
         }
     }
     rewritten.iter().all(|id| allowed.contains(id))
+}
+
+/// The objects of the filled fields, if the form reads back with the values
+/// they were given and otherwise as it was.
+fn filled(
+    base: &Pdf,
+    saved: &Pdf,
+    values: &BTreeMap<ObjectIdentifier, Vec<String>>,
+) -> Option<BTreeSet<ObjectIdentifier>> {
+    let mut objects = BTreeSet::new();
+    if values.is_empty() {
+        return Some(objects);
+    }
+    let (old, new) = (form(base), form(saved));
+    if old.fields.len() != new.fields.len() {
+        return None;
+    }
+    for (old, new) in old.fields.iter().zip(&new.fields) {
+        let mut want = old.clone();
+        if let Some(values) = values.get(&old.object) {
+            objects.extend([old.object, old.widget]);
+            want.values = match &old.control {
+                Control::Check { on } | Control::Radio { on, .. } if !values.contains(on) => {
+                    vec![OFF.into()]
+                }
+                Control::Check { on } | Control::Radio { on, .. } => vec![on.clone()],
+                _ => values.clone(),
+            };
+            want.has_appearance = !old.rect.is_zero_area();
+        }
+        if *new != want {
+            return None;
+        }
+    }
+    let same = objects.iter().all(|id| {
+        let [old, new] = [base, saved].map(|pdf| pdf.xref().get::<Dict<'_>>(*id));
+        old.zip(new)
+            .is_some_and(|(old, new)| same_dict_except(&old, &new, VALUE))
+    });
+    same.then_some(objects)
 }
 
 /// The objects the base defines that now resolve into the update, by hayro's
@@ -296,9 +343,11 @@ fn same_entry(a: &Dict<'_>, b: &Dict<'_>, key: &str) -> bool {
 }
 
 /// Whether two dictionaries hold the same entries, but for `except`.
-fn same_dict_except(a: &Dict<'_>, b: &Dict<'_>, except: &[u8]) -> bool {
-    fn entries<'a>(d: &Dict<'a>, except: &[u8]) -> Vec<(Name<'a>, MaybeRef<Object<'a>>)> {
-        d.entries().filter(|(k, _)| k.as_ref() != except).collect()
+fn same_dict_except(a: &Dict<'_>, b: &Dict<'_>, except: &[&[u8]]) -> bool {
+    fn entries<'a>(d: &Dict<'a>, except: &[&[u8]]) -> Vec<(Name<'a>, MaybeRef<Object<'a>>)> {
+        d.entries()
+            .filter(|(k, _)| !except.contains(&k.as_ref()))
+            .collect()
     }
     let (a, b) = (entries(a, except), entries(b, except));
     a.len() == b.len()
@@ -313,7 +362,7 @@ fn same(a: &MaybeRef<Object<'_>>, b: &MaybeRef<Object<'_>>) -> bool {
     match (a, b) {
         (MaybeRef::Ref(x), MaybeRef::Ref(y)) => x == y,
         (MaybeRef::NotRef(x), MaybeRef::NotRef(y)) => match (x, y) {
-            (Object::Dict(x), Object::Dict(y)) => same_dict_except(x, y, b""),
+            (Object::Dict(x), Object::Dict(y)) => same_dict_except(x, y, &[]),
             (Object::Array(x), Object::Array(y)) => {
                 let (x, y): (Vec<_>, Vec<_>) = (x.raw_iter().collect(), y.raw_iter().collect());
                 x.len() == y.len() && x.iter().zip(&y).all(|(a, b)| same(a, b))
