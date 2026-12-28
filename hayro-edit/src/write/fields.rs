@@ -116,7 +116,13 @@ impl Writer {
         values: &[String],
         control: &Control,
     ) -> Result<Vec<u8>, Error> {
-        let string = |value: &String| self.string(id, &text_bytes(written(value)));
+        let string = |value: &String| {
+            let value = match control {
+                Control::Choice { .. } => written(value),
+                _ => value,
+            };
+            self.string(id, &text_bytes(value))
+        };
         let value = match (control, values) {
             (
                 Control::Push | Control::Signature { .. } | Control::Text { password: true, .. },

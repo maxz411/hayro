@@ -14,8 +14,8 @@ use crate::primitive::{WriteDirect, WriteIndirect};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use hayro_syntax::object::dict::keys::{
-    ANNOTS, AP, AS, COLORSPACE, EXT_G_STATE, F, FONT, GROUP, N, OC, OCPROPERTIES, PATTERN,
-    PROPERTIES, RECT, SHADING, USER_UNIT, XOBJECT,
+    ANNOTS, AP, AS, COLORSPACE, EXT_G_STATE, F, FONT, GROUP, N, OC, OCPROPERTIES, OUTPUT_INTENTS,
+    PATTERN, PRINT_SCALING, PROPERTIES, RECT, SHADING, USER_UNIT, VIEWER_PREFERENCES, XOBJECT,
 };
 use hayro_syntax::object::{Array, Dict, ObjRef, Object};
 use hayro_syntax::page::{Page, Resources, Rotation};
@@ -93,9 +93,17 @@ pub fn pages_to_print(pdf: &Pdf, page_indices: &[usize]) -> Result<Vec<u8>, Extr
     let mut output = pdf_writer::Pdf::new();
     let mut catalog = output.catalog(catalog_ref);
     catalog.pages(ctx.page_tree_parent_ref);
-    let source = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id());
-    if let Some(layers) = source.and_then(|source| source.get::<Dict<'_>>(OCPROPERTIES)) {
-        layers.write_direct(catalog.insert(Name(OCPROPERTIES)), &mut ctx);
+    if let Some(source) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) {
+        copy_entries(
+            &source,
+            &[OCPROPERTIES, OUTPUT_INTENTS],
+            &mut ctx,
+            &mut catalog,
+        );
+        if let Some(preferences) = source.get::<Dict<'_>>(VIEWER_PREFERENCES) {
+            let mut output = catalog.insert(Name(VIEWER_PREFERENCES)).dict();
+            copy_entries(&preferences, &[PRINT_SCALING], &mut ctx, &mut output);
+        }
     }
     catalog.finish();
 
@@ -406,6 +414,8 @@ fn write_printed_annotations(
 ) {
     const HIDDEN: u32 = 1 << 1;
     const PRINT: u32 = 1 << 2;
+    const NO_ZOOM: u32 = 1 << 3;
+    const NO_ROTATE: u32 = 1 << 4;
 
     let Some(annotations) = page.get::<Array<'_>>(ANNOTS) else {
         return;
@@ -424,12 +434,21 @@ fn write_printed_annotations(
         let mut dict = output.push().dict();
         // Viewers draw a stamp's appearance as it is, but a widget's only with its form.
         dict.pair(Name(b"Subtype"), Name(b"Stamp"));
-        dict.pair(Name(F), PRINT as i32);
+        dict.pair(Name(F), (flags & (PRINT | NO_ZOOM | NO_ROTATE)) as i32);
         appearance.write_direct(dict.insert(Name(AP)).dict().insert(Name(N)), ctx);
-        for key in [RECT, AS, OC] {
-            if let Some(value) = annotation.get_raw::<Object<'_>>(key) {
-                value.write_direct(dict.insert(Name(key)), ctx);
-            }
+        copy_entries(&annotation, &[RECT, AS, OC], ctx, &mut dict);
+    }
+}
+
+fn copy_entries(
+    source: &Dict<'_>,
+    keys: &[&[u8]],
+    ctx: &mut ExtractionContext<'_>,
+    output: &mut pdf_writer::Dict<'_>,
+) {
+    for key in keys {
+        if let Some(value) = source.get_raw::<Object<'_>>(key) {
+            value.write_direct(output.insert(Name(key)), ctx);
         }
     }
 }

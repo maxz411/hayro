@@ -282,7 +282,7 @@ fn what_is_written_the_same_is_told_apart() {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] >> >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> /Annots [4 0 R 5 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> /Annots [4 0 R 5 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 16 0 R 17 0 R 18 0 R] >>".into(),
         format!("<< /Subtype /Widget {towns} /T (list) /V (s) /I [1] /Rect [20 300 120 345] /F 4 >>"),
         format!("<< /Subtype /Widget {towns} /T (menu) /Ff 131072 /Rect [20 200 120 220] /F 4 >>"),
         radio(0, 0),
@@ -292,8 +292,12 @@ fn what_is_written_the_same_is_told_apart() {
         button(7, 80),
         button(7, 110),
         "<< /Subtype /Widget /FT /Tx /Ff 8192 /T (secret) /Rect [20 100 120 120] /F 4 >>".into(),
-        "null".into(),
+        "<< /Subtype /Widget /FT /Tx /T (note) /Rect [20 60 120 80] /F 4 >>".into(),
         "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 15 >>\nstream\n0 0 20 20 re f\nendstream".into(),
+        "<< /FT /Btn /Ff 32768 /T (bare) >>".into(),
+        "<< /Subtype /Widget /Parent 15 0 R /Rect [140 20 160 40] /F 4 /AP << /N << /1 14 0 R >> >> >>".into(),
+        "<< /Subtype /Widget /Parent 15 0 R /Rect [170 20 190 40] /F 4 >>".into(),
+        "<< /Subtype /Widget /Parent 15 0 R /Rect [200 20 220 40] /F 4 >>".into(),
     ];
     let objects: Vec<String> = objects.into();
     let base = Pdf::new(pdf(&objects.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
@@ -314,6 +318,8 @@ fn what_is_written_the_same_is_told_apart() {
     };
     let (apart, unison) = (on("radio0"), on("radio1"));
     assert!(apart[0] != apart[1] && unison[0] == unison[1]);
+    let bare = on("bare");
+    assert_eq!(bare, ["1", "0", "2"]);
 
     let second = options[1].value.as_str();
     let after = saved(
@@ -323,12 +329,16 @@ fn what_is_written_the_same_is_told_apart() {
             fill(5, &[second]),
             fill(6, &[&apart[1]]),
             fill(7, &[&unison[1]]),
+            fill(13, &["a\u{ffff}b"]),
+            fill(15, &[&bare[2]]),
         ],
     );
     assert_eq!((rows(&after, 4), rows(&after, 5)), (vec![0], vec![1]));
     assert_eq!(field(&form(&after), "menu").values, [second]);
+    assert_eq!(field(&form(&after), "note").values, ["a\u{ffff}b"]);
     let dark = |left: usize| ink(&after, [left, 20, left + 20, 40], [255; 3]) > 0;
     assert_eq!([20, 50, 80, 110].map(dark), [false, true, true, true]);
+    assert_eq!([140, 170, 200].map(dark), [false, false, true]);
 
     let edits = vec![fill(12, &["x"])];
     let refused = Layer { edits }.apply(&base, None);

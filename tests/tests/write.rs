@@ -377,9 +377,9 @@ fn pages_to_print() {
     };
     let layered = |look: &str| form(look).replacen(" >>", " /OC 11 0 R >>", 1);
     let source = document(&[
-        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [11 0 R] /D << /OFF [11 0 R] >> >> >>".into(),
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [11 0 R] /D << /OFF [11 0 R] >> >> /OutputIntents [<< /S /GTS_PDFA1 >>] /ViewerPreferences << /PrintScaling /None /HideMenubar true >> >>".into(),
         "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R] /MediaBox [0 0 200 300] /Resources << /XObject << /X 8 0 R >> >> >>".into(),
-        format!("<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Annots [{} {}] >>", square(4), square(6)),
+        format!("<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Annots [{} {}] >>", square(4 | 8 | 16), square(6)),
         "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [5 0 R 6 0 R] /Rotate 90 /Resources << /XObject << /X 10 0 R /Y 12 0 R >> >> >>".into(),
         "<< /Type /Page /Parent 4 0 R /Contents 7 0 R /MediaBox [0 0 200 200] >>".into(),
         format!("<< /Type /Page /Parent 4 0 R /Contents 7 0 R /Rotate 0 /Annots [{}] >>", square(0)),
@@ -407,6 +407,8 @@ fn pages_to_print() {
         let has = |look: &[u8]| memchr::memmem::find(&printed, look).is_some();
         assert_eq!(has(b"1 0 0 rg"), chosen.contains(&0));
         assert_eq!(has(b"0 0 1 rg"), chosen != [0]);
+        assert_eq!(has(b"/F 28"), chosen.contains(&0));
+        assert!(has(b"/GTS_PDFA1") && has(b"/PrintScaling /None") && !has(b"/HideMenubar"));
 
         let printed = drawn(&Pdf::new(printed).unwrap());
         assert_eq!(printed.len(), chosen.len());

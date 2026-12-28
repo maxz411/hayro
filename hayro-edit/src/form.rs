@@ -268,8 +268,8 @@ pub(crate) fn widgets(pdf: &Pdf) -> Vec<Widget<'_>> {
     // A parent lists all its kids, so reading it for each is quadratic.
     let mut parents = BTreeMap::<ObjectIdentifier, Option<Dict<'_>>>::new();
     let mut lists = BTreeMap::<ObjectIdentifier, Arc<[Choice]>>::new();
-    let mut counts = BTreeMap::<(ObjectIdentifier, Option<String>), usize>::new();
-    let mut numbers = BTreeMap::new();
+    let mut states = BTreeMap::<(ObjectIdentifier, String), usize>::new();
+    let mut twins = BTreeMap::new();
     for (page, entry) in pdf.pages().iter().enumerate() {
         let annots = entry.raw().get::<Array<'_>>("Annots");
         for id in annots.iter().flat_map(Array::raw_iter).filter_map(object) {
@@ -302,18 +302,29 @@ pub(crate) fn widgets(pdf: &Pdf) -> Vec<Widget<'_>> {
                 number: 0,
                 twins: 0,
             };
-            // A page can list a widget twice.
-            (widget.number, widget.twins) = *numbers.entry(id).or_insert_with(|| {
-                [None, widget.state()]
-                    .map(|state| {
-                        let count = counts.entry((widget.owner(), state)).or_default();
-                        *count += 1;
-                        *count - 1
-                    })
-                    .into()
-            });
+            if let Some(state) = widget.state() {
+                // A page can list a widget twice.
+                widget.twins = *twins.entry(id).or_insert_with(|| {
+                    let count = states.entry((widget.owner(), state)).or_default();
+                    *count += 1;
+                    *count - 1
+                });
+            }
             found.push(widget);
         }
+    }
+    let mut numbers = BTreeMap::new();
+    let mut unused = BTreeMap::<ObjectIdentifier, usize>::new();
+    for widget in found.iter_mut().filter(|widget| widget.state().is_none()) {
+        let owner = widget.owner();
+        widget.number = *numbers.entry(widget.id).or_insert_with(|| {
+            let number = unused.entry(owner).or_default();
+            while states.contains_key(&(owner, number.to_string())) {
+                *number += 1;
+            }
+            *number += 1;
+            *number - 1
+        });
     }
     found
 }
@@ -331,9 +342,9 @@ pub(crate) struct Widget<'a> {
     /// The widget, then its field and that field's ancestors.
     chain: Vec<(ObjectIdentifier, Dict<'a>)>,
     options: Arc<[Choice]>,
-    /// How many of the field's widgets come before it.
+    /// What to call its state if it names none, which no other of the field's is called.
     number: usize,
-    /// How many of those have the same state when they are on.
+    /// How many of the field's widgets before it have the same state when they are on.
     twins: usize,
 }
 
@@ -540,7 +551,7 @@ fn options(field: &Dict<'_>) -> Arc<[Choice]> {
 }
 
 /// Between a value and its number among those that are written the same. No
-/// text has it.
+/// state or option has it.
 const APART: char = '\u{ffff}';
 
 /// A value of its own for what has `twins` before it that are written the
