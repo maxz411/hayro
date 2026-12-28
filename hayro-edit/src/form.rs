@@ -7,6 +7,7 @@ use hayro_syntax::content::UntypedIter;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIdentifier, Stream};
 use kurbo::Rect;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A file's form.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,7 +56,7 @@ pub struct Field {
     /// What kind of field it is.
     pub control: Control,
     /// The field's value: the state of a button, the text of a text field, or
-    /// what is chosen in a choice field.
+    /// the values of what is chosen in a choice field, in its options' order.
     pub values: Vec<String>,
     /// The size of its text, 0 when it fits the widget.
     pub size: f32,
@@ -76,7 +77,8 @@ pub enum Control {
     Text {
         /// Whether it takes several lines.
         multiline: bool,
-        /// Whether it hides what is typed.
+        /// Whether it hides what is typed, which can't be filled: a file never
+        /// holds a password.
         password: bool,
         /// Whether each character has a cell of its own, `max` of them.
         comb: bool,
@@ -102,7 +104,7 @@ pub enum Control {
     /// A menu or a list.
     Choice {
         /// What there is to choose from.
-        options: Vec<Choice>,
+        options: Arc<[Choice]>,
         /// Whether it is a list, open on the page, and not a menu.
         list: bool,
         /// Whether it also takes text that isn't an option.
@@ -134,7 +136,7 @@ pub enum Align {
 /// An option of a choice field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
-    /// What the field's value is when it is chosen.
+    /// What the field's value is when it is chosen, which no other option has.
     pub value: String,
     /// What it reads as.
     pub label: String,
@@ -182,8 +184,7 @@ pub fn form(pdf: &Pdf) -> Form {
         });
     let fields: Vec<_> = widgets
         .iter()
-        .zip(numbers(&widgets))
-        .filter_map(|(widget, number)| widget.field(&acro, number))
+        .filter_map(|widget| widget.field(&acro))
         .collect();
     signed |= fields
         .iter()
@@ -266,6 +267,9 @@ pub(crate) fn widgets(pdf: &Pdf) -> Vec<Widget<'_>> {
     let mut found = Vec::new();
     // A parent lists all its kids, so reading it for each is quadratic.
     let mut parents = BTreeMap::<ObjectIdentifier, Option<Dict<'_>>>::new();
+    let mut lists = BTreeMap::<ObjectIdentifier, Arc<[Choice]>>::new();
+    let mut counts = BTreeMap::<(ObjectIdentifier, Option<String>), usize>::new();
+    let mut numbers = BTreeMap::new();
     for (page, entry) in pdf.pages().iter().enumerate() {
         let annots = entry.raw().get::<Array<'_>>("Annots");
         for id in annots.iter().flat_map(Array::raw_iter).filter_map(object) {
@@ -285,7 +289,30 @@ pub(crate) fn widgets(pdf: &Pdf) -> Vec<Widget<'_>> {
             {
                 chain.push((parent, field.clone()));
             }
-            found.push(Widget { id, page, chain });
+            let list = chain.iter().find(|(_, field)| field.contains_key("Opt"));
+            let options = list.map(|(id, field)| {
+                let list = field.get_ref("Opt").map_or(*id, Into::into);
+                lists.entry(list).or_insert_with(|| options(field)).clone()
+            });
+            let mut widget = Widget {
+                id,
+                page,
+                chain,
+                options: options.unwrap_or_default(),
+                number: 0,
+                twins: 0,
+            };
+            // A page can list a widget twice.
+            (widget.number, widget.twins) = *numbers.entry(id).or_insert_with(|| {
+                [None, widget.state()]
+                    .map(|state| {
+                        let count = counts.entry((widget.owner(), state)).or_default();
+                        *count += 1;
+                        *count - 1
+                    })
+                    .into()
+            });
+            found.push(widget);
         }
     }
     found
@@ -303,6 +330,11 @@ pub(crate) struct Widget<'a> {
     page: usize,
     /// The widget, then its field and that field's ancestors.
     chain: Vec<(ObjectIdentifier, Dict<'a>)>,
+    options: Arc<[Choice]>,
+    /// How many of the field's widgets come before it.
+    number: usize,
+    /// How many of those have the same state when they are on.
+    twins: usize,
 }
 
 impl<'a> Widget<'a> {
@@ -342,9 +374,8 @@ impl<'a> Widget<'a> {
             .unwrap_or_default()
     }
 
-    /// What kind of field this is; `number` tells a radio button that names no
-    /// state from the others of its group.
-    pub(crate) fn control(&self, number: usize) -> Option<Control> {
+    /// What kind of field this is.
+    pub(crate) fn control(&self) -> Option<Control> {
         let bits = self.flag_bits();
         let has = |bit: u32| bits & (1 << (bit - 1)) != 0;
         let align = match self.inherited("Q").and_then(Object::into_i32) {
@@ -367,14 +398,18 @@ impl<'a> Widget<'a> {
                 }
                 b"Btn" if has(17) => Control::Push,
                 b"Btn" if has(16) => Control::Radio {
-                    on: self.state().unwrap_or_else(|| number.to_string()),
+                    on: match self.state() {
+                        Some(state) if has(26) => state,
+                        Some(state) => unique(state, self.twins),
+                        None => self.number.to_string(),
+                    },
                     clears: !has(15),
                 },
                 b"Btn" => Control::Check {
                     on: self.state().unwrap_or_else(|| "Yes".into()),
                 },
                 b"Ch" => Control::Choice {
-                    options: self.options(),
+                    options: self.options.clone(),
                     list: !has(18),
                     editable: has(18) && has(19),
                     multiple: !has(18) && has(22),
@@ -398,26 +433,6 @@ impl<'a> Widget<'a> {
         })
     }
 
-    fn options(&self) -> Vec<Choice> {
-        let options = self.inherited("Opt").and_then(Object::into_array);
-        options
-            .iter()
-            .flat_map(|list| list.iter::<Object<'_>>())
-            .map(|option| match option {
-                Object::Array(pair) => {
-                    let mut pair = pair.iter::<Object<'_>>().map(|o| text(&o));
-                    let value = pair.next().unwrap_or_default();
-                    let label = pair.next().unwrap_or_else(|| value.clone());
-                    Choice { value, label }
-                }
-                option => Choice {
-                    value: text(&option),
-                    label: text(&option),
-                },
-            })
-            .collect()
-    }
-
     /// Whether a button has the picture of being on, or another field that of
     /// its value.
     pub(crate) fn has_appearance(&self, control: &Control) -> bool {
@@ -427,7 +442,7 @@ impl<'a> Widget<'a> {
                 .get::<Dict<'_>>("AP")
                 .and_then(|ap| ap.get::<Dict<'_>>("N"))
                 .is_some_and(|states| {
-                    name_bytes(on).is_some_and(|on| states.get::<Stream<'_>>(on).is_some())
+                    name_bytes(written(on)).is_some_and(|on| states.get::<Stream<'_>>(on).is_some())
                 }),
             _ => read::painted(self.dict()),
         }
@@ -435,23 +450,42 @@ impl<'a> Widget<'a> {
 
     fn values(&self, control: &Control) -> Vec<String> {
         match control {
-            Control::Check { .. } | Control::Radio { .. } => {
+            Control::Check { on } | Control::Radio { on, .. } => {
                 let state = self.dict().get::<Name<'_>>("AS");
-                vec![state.map_or_else(|| OFF.into(), |s| latin(s.as_ref()))]
+                let state = state.map_or_else(|| OFF.into(), |s| latin(s.as_ref()));
+                vec![match state == written(on) {
+                    true => on.clone(),
+                    false => state,
+                }]
             }
             Control::Push | Control::Signature { .. } => Vec::new(),
-            _ => match self.inherited("V") {
-                Some(Object::Array(values)) => {
-                    values.iter::<Object<'_>>().map(|v| text(&v)).collect()
+            _ => {
+                let mut values = match self.inherited("V") {
+                    Some(Object::Array(values)) => {
+                        values.iter::<Object<'_>>().map(|v| text(&v)).collect()
+                    }
+                    Some(Object::Null(_)) | None => Vec::new(),
+                    Some(value) => vec![text(&value)],
+                };
+                let rows = self.inherited("I").and_then(Object::into_array);
+                let rows: Vec<_> = rows.iter().flat_map(|rows| rows.iter::<usize>()).collect();
+                let mut chosen = BTreeMap::<&str, Vec<&String>>::new();
+                for option in rows.iter().rev().filter_map(|&row| self.options.get(row)) {
+                    let same = chosen.entry(written(&option.value)).or_default();
+                    same.push(&option.value);
                 }
-                Some(Object::Null(_)) | None => Vec::new(),
-                Some(value) => vec![text(&value)],
-            },
+                for value in &mut values {
+                    if let Some(option) = chosen.get_mut(value.as_str()).and_then(Vec::pop) {
+                        value.clone_from(option);
+                    }
+                }
+                values
+            }
         }
     }
 
-    fn field(&self, acro: &Dict<'a>, number: usize) -> Option<Field> {
-        let control = self.control(number)?;
+    fn field(&self, acro: &Dict<'a>) -> Option<Field> {
+        let control = self.control()?;
         let bits = self.flag_bits();
         let shown = self.dict().get::<u32>("F").unwrap_or(0);
         let mut names: Vec<_> = self
@@ -481,17 +515,46 @@ impl<'a> Widget<'a> {
     }
 }
 
-/// The number of each widget among those of its field.
-pub(crate) fn numbers(widgets: &[Widget<'_>]) -> Vec<usize> {
-    let mut counts = BTreeMap::<ObjectIdentifier, usize>::new();
-    widgets
-        .iter()
-        .map(|widget| {
-            let count = counts.entry(widget.owner()).or_default();
-            *count += 1;
-            *count - 1
+/// The options `field` lists.
+fn options(field: &Dict<'_>) -> Arc<[Choice]> {
+    let mut seen = BTreeMap::<String, usize>::new();
+    let options = field.get::<Array<'_>>("Opt");
+    let options = options.iter().flat_map(|list| list.iter::<Object<'_>>());
+    options
+        .map(|option| {
+            let (value, label) = match &option {
+                Object::Array(pair) => {
+                    let mut pair = pair.iter::<Object<'_>>().map(|o| text(&o));
+                    let value = pair.next().unwrap_or_default();
+                    let label = pair.next().unwrap_or_else(|| value.clone());
+                    (value, label)
+                }
+                option => (text(option), text(option)),
+            };
+            let same = seen.entry(value.clone()).or_default();
+            *same += 1;
+            let value = unique(value, *same - 1);
+            Choice { value, label }
         })
         .collect()
+}
+
+/// Between a value and its number among those that are written the same. No
+/// text has it.
+const APART: char = '\u{ffff}';
+
+/// A value of its own for what has `twins` before it that are written the
+/// same.
+fn unique(value: String, twins: usize) -> String {
+    match twins {
+        0 => value,
+        _ => format!("{value}{APART}{twins}"),
+    }
+}
+
+/// How a value is written in the file.
+pub(crate) fn written(value: &str) -> &str {
+    value.split_once(APART).map_or(value, |(value, _)| value)
 }
 
 /// What a default appearance string sets.

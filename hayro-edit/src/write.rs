@@ -23,9 +23,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 mod fields;
-mod pages;
-
-pub(crate) use pages::with_pages;
 
 /// Keys of an annotation dictionary the model and the writer cover. A replaced
 /// annotation keeps every other entry.
@@ -46,19 +43,11 @@ const MODELLED: &[&[u8]] = &[
     b"Contents",
 ];
 
-/// The page tree as the catalog has it.
-struct PageTree {
-    root: ObjectIdentifier,
-    /// The page objects, in order.
-    pages: Vec<ObjectIdentifier>,
-    /// The node that lists each page and each other node.
-    parents: BTreeMap<ObjectIdentifier, ObjectIdentifier>,
-}
-
-/// An intact walk of the page tree from the catalog, or `Damaged` where the
-/// tree isn't intact: hayro then finds pages by itself, and an update could
-/// write to a page the catalog can't reach.
-fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<PageTree, Error> {
+/// The page objects an intact walk of the page tree from the catalog
+/// reaches, in order, or `Damaged` where the tree isn't intact: hayro then
+/// finds pages by itself, and an update could write to a page the catalog
+/// can't reach.
+fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<Vec<ObjectIdentifier>, Error> {
     let reference = |raw: &[u8]| {
         Reader::new(raw)
             .read_without_context::<ObjRef>()
@@ -71,7 +60,6 @@ fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<PageTree, Error> {
         .ok_or(Error::Damaged)?;
     let root = catalog.get_ref("Pages").ok_or(Error::Damaged)?.into();
     let mut pages = Vec::new();
-    let mut parents = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -87,42 +75,24 @@ fn page_tree(pdf: &Pdf, tail: &Tail) -> Result<PageTree, Error> {
                 let kids = node.get::<Array<'_>>("Kids").ok_or(Error::Damaged)?;
                 let kids = array_items(kids.data(), false).ok_or(Error::Damaged)?;
                 for kid in kids.into_iter().rev() {
-                    let kid = reference(kid)?;
-                    parents.insert(kid, id);
-                    stack.push(kid);
+                    stack.push(reference(kid)?);
                 }
             }
             Some(b"Page") => pages.push(id),
             _ => return Err(Error::Damaged),
         }
     }
-    Ok(PageTree {
-        root,
-        pages,
-        parents,
-    })
+    Ok(pages)
 }
 
 /// Whether hayro reads the same pages an intact page tree holds.
-fn intact(pdf: &Pdf, tree: &PageTree) -> Result<(), Error> {
+fn intact(pdf: &Pdf, tail: &Tail) -> Result<(), Error> {
+    let walked = page_tree(pdf, tail)?;
     let read: Vec<_> = pdf.pages().iter().map(|p| p.raw().obj_id()).collect();
-    let walked = &tree.pages;
-    if read.len() != walked.len() || read.iter().zip(walked).any(|(r, w)| *r != Some(*w)) {
+    if read.len() != walked.len() || read.iter().zip(&walked).any(|(r, w)| *r != Some(*w)) {
         return Err(Error::Damaged);
     }
     Ok(())
-}
-
-/// A page's own object. One written inline in `/Kids` reports its
-/// container's identifier, which an update would replace: it is `Damaged`.
-fn own_dict(pdf: &Pdf, page: &Page<'_>) -> Result<ObjectIdentifier, Error> {
-    let raw = page.raw();
-    let id = raw.obj_id().ok_or(Error::Damaged)?;
-    let own = pdf.xref().get::<Dict<'_>>(id).ok_or(Error::Damaged)?;
-    match own.data() == raw.data() {
-        true => Ok(id),
-        false => Err(Error::Damaged),
-    }
 }
 
 /// A page's `/Annots` while the layer is applied.
@@ -154,8 +124,16 @@ pub(crate) fn write(
     modified: Option<i64>,
 ) -> Result<Update, Error> {
     let tail = tail::read(pdf)?;
-    intact(pdf, &page_tree(pdf, &tail)?)?;
-    let mut u = Writer::new(pdf, &tail, first_free, modified);
+    intact(pdf, &tail)?;
+    let mut u = Writer {
+        crypt: pdf.encryption(),
+        no_random: Cell::new(false),
+        modified,
+        // New objects go above every object the file defines or mentions,
+        // whatever /Size says.
+        next: first_free.max(tail.size),
+        objects: BTreeMap::new(),
+    };
     let mut pages: BTreeMap<usize, PageAnnots<'_>> = BTreeMap::new();
     let mut expected = Expected::default();
     let changes_existing = layer
@@ -324,7 +302,13 @@ fn superseded(later: &[Edit], object: ObjectIdentifier) -> bool {
 impl<'a> PageAnnots<'a> {
     fn read(pdf: &Pdf, page: &Page<'a>) -> Result<Self, Error> {
         let raw = page.raw();
-        let id = own_dict(pdf, page)?;
+        // The page must be an object of its own: one written inline in /Kids
+        // reports its container's identifier, which the update would replace.
+        let id = raw.obj_id().ok_or(Error::Damaged)?;
+        let own = pdf.xref().get::<Dict<'_>>(id).ok_or(Error::Damaged)?;
+        if own.data() != raw.data() {
+            return Err(Error::Damaged);
+        }
         let array = raw.get::<Array<'a>>("Annots");
         let items = match &array {
             Some(a) => array_items(a.data(), false)
@@ -345,18 +329,6 @@ impl<'a> PageAnnots<'a> {
 }
 
 impl Writer {
-    fn new(pdf: &Pdf, tail: &Tail, first_free: u32, modified: Option<i64>) -> Self {
-        Self {
-            crypt: pdf.encryption(),
-            no_random: Cell::new(false),
-            modified,
-            // New objects go above every object the file defines or mentions,
-            // whatever /Size says.
-            next: first_free.max(tail.size),
-            objects: BTreeMap::new(),
-        }
-    }
-
     fn alloc(&mut self) -> Result<ObjectIdentifier, Error> {
         let id = ObjectIdentifier::new(self.next, 0);
         self.next = self.next.checked_add(1).ok_or(Error::Damaged)?;

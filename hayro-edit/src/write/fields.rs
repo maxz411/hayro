@@ -4,11 +4,11 @@ use super::{Writer, reference_str};
 use crate::Error;
 use crate::fill::{self, Drawing};
 use crate::fonts::{Embedded, Face, Font, Tables, embed, standard_dict};
-use crate::form::{self, Control, OFF, Widget, name_bytes};
+use crate::form::{self, Control, OFF, Widget, name_bytes, written};
 use crate::syntax::{dict_entries, num, text_bytes};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Dict, Object, ObjectIdentifier};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 /// The value to give a field, and the fonts to draw it with.
@@ -28,34 +28,29 @@ impl Writer {
         let acro = form::acro(pdf);
         let all = form::widgets(pdf);
         let mut shown = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for (widget, number) in all.iter().zip(form::numbers(&all)) {
+        for widget in &all {
             if fills.contains_key(&widget.owner()) {
                 let widgets = shown.entry(widget.owner()).or_default();
-                widgets.entry(widget.id).or_insert((widget, number));
+                widgets.insert(widget.id, widget);
             }
         }
         let mut tables = Tables::new();
         for (&field, fill) in fills {
             let widgets = shown.get(&field).ok_or(Error::NotAField(field))?;
             let mut entries = BTreeMap::<ObjectIdentifier, Vec<u8>>::new();
-            let mut button = false;
-            for (&id, &(widget, number)) in widgets {
-                let control = widget.control(number).ok_or(Error::NotAField(field))?;
-                button = match control {
-                    Control::Check { .. } | Control::Radio { .. } => true,
-                    Control::Push | Control::Signature { .. } => {
-                        return Err(Error::NotAField(field));
-                    }
-                    _ => false,
-                };
+            let mut value = Vec::new();
+            for (&id, &widget) in widgets {
+                let control = widget.control().ok_or(Error::NotAField(field))?;
+                if value.is_empty() {
+                    value = self.value(field, fill.values, &control)?;
+                }
                 entries.insert(id, self.shows(&acro, widget, &control, fill, &mut tables)?);
             }
-            let value = self.value(field, fill.values, button)?;
             entries.entry(field).or_default().extend(value);
             for (id, entries) in entries {
                 let original = pdf.xref().get::<Dict<'_>>(id);
                 let original = original.ok_or(Error::NotAField(field))?;
-                let written = dict_entries(&[b"<<", entries.as_slice(), b">>"].concat())
+                let new = dict_entries(&[b"<<", entries.as_slice(), b">>"].concat())
                     .ok_or(Error::Damaged)?
                     .into_iter()
                     .map(|entry| entry.key)
@@ -63,7 +58,7 @@ impl Writer {
                 let mut d = b"<<\n".to_vec();
                 self.entries(&mut d, id, &original, |key| {
                     let stale = id == field && [&b"V"[..], b"I", b"RV"].contains(&key);
-                    !stale && !written.iter().any(|w| w == key)
+                    !stale && !new.iter().any(|w| w == key)
                 })?;
                 d.extend(entries);
                 d.extend_from_slice(b">>");
@@ -90,7 +85,7 @@ impl Writer {
             let form = self.drawing(&drawing)?;
             return Ok(format!("/AP << /N {} >>\n", reference_str(form)).into_bytes());
         };
-        let state = name(on)?;
+        let state = name(written(on))?;
         let mut entries = b"/AS ".to_vec();
         match fill.values.contains(on) {
             true => entries.extend_from_slice(&state),
@@ -114,26 +109,50 @@ impl Writer {
         Ok(entries)
     }
 
+    /// The entries that hold the value on the field `id`.
     fn value(
         &self,
         id: ObjectIdentifier,
         values: &[String],
-        button: bool,
+        control: &Control,
     ) -> Result<Vec<u8>, Error> {
-        let value = match values {
-            _ if button => name(values.first().map_or(OFF, String::as_str))?,
-            [] => return Ok(Vec::new()),
-            [value] => self.string(id, &text_bytes(value)),
-            values => {
-                let mut array = b"[".to_vec();
-                for value in values {
-                    array.extend(self.string(id, &text_bytes(value)));
-                }
-                array.push(b']');
-                array
+        let string = |value: &String| self.string(id, &text_bytes(written(value)));
+        let value = match (control, values) {
+            (
+                Control::Push | Control::Signature { .. } | Control::Text { password: true, .. },
+                _,
+            ) => {
+                return Err(Error::NotAField(id));
             }
+            (Control::Check { .. } | Control::Radio { .. }, _) => {
+                name(values.first().map_or(OFF, |value| written(value)))?
+            }
+            (_, []) => return Ok(Vec::new()),
+            (_, [value]) => string(value),
+            (_, values) => [
+                b"[",
+                &*values.iter().flat_map(string).collect::<Vec<_>>(),
+                b"]",
+            ]
+            .concat(),
         };
-        Ok([b"/V ", value.as_slice(), b"\n"].concat())
+        let mut entries = [b"/V ", value.as_slice(), b"\n"].concat();
+        if let Control::Choice { options, .. } = control {
+            let chosen: BTreeSet<_> = values.iter().map(|value| written(value)).collect();
+            let of_values = options.iter().enumerate();
+            let of_values = of_values.filter(|(_, option)| chosen.contains(written(&option.value)));
+            let of_values: Vec<_> = of_values.collect();
+            // The rows tell more only where a value alone doesn't.
+            if values.len() > 1 || of_values.len() > values.len() {
+                let values: BTreeSet<_> = values.iter().collect();
+                let rows = of_values
+                    .iter()
+                    .filter(|(_, option)| values.contains(&option.value));
+                let rows: Vec<_> = rows.map(|(row, _)| row.to_string()).collect();
+                let _ = writeln!(entries, "/I [{}]", rows.join(" "));
+            }
+        }
+        Ok(entries)
     }
 
     /// The form that shows `drawing`.

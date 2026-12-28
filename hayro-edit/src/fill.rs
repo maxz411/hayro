@@ -4,6 +4,7 @@ use crate::fonts::{Face, Font, Fonts, Glyph, Tables};
 use crate::form::{Align, Choice, Control, Style, Widget, color};
 use crate::syntax::num;
 use hayro_syntax::object::{Array, Dict, Name, Stream};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 /// An appearance to write as a form of the widget's size.
@@ -50,14 +51,8 @@ pub(crate) fn text<'a>(
             max: Some(cells),
             ..
         } => frame.comb(&mut fonts, &style, &line(values, false), *cells),
-        Control::Text {
-            password, align, ..
-        } => {
-            let mut text = line(values, false);
-            if *password {
-                text = text.chars().map(|_| '•').collect();
-            }
-            frame.line(&mut fonts, &style, &text, *align);
+        Control::Text { align, .. } => {
+            frame.line(&mut fonts, &style, &line(values, false), *align);
         }
         Control::Choice {
             options,
@@ -72,10 +67,9 @@ pub(crate) fn text<'a>(
             frame.list(&mut fonts, &style, options, values, first, *align);
         }
         Control::Choice { options, align, .. } => {
-            let value = line(values, false);
-            let option = options.iter().find(|option| option.value == value);
-            let shown = option.map_or(value.as_str(), |option| &option.label);
-            frame.line(&mut fonts, &style, shown, *align);
+            let option = options.iter().find(|o| values.first() == Some(&o.value));
+            let shown = option.map_or(values, |option| std::slice::from_ref(&option.label));
+            frame.line(&mut fonts, &style, &line(shown, false), *align);
         }
         _ => {}
     }
@@ -170,7 +164,7 @@ impl Frame {
         };
         let [w, _] = size;
         frame.pad = frame.border + (w / 10.0).min(2.0);
-        let round = matches!(widget.control(0), Some(Control::Radio { .. }));
+        let round = matches!(widget.control(), Some(Control::Radio { .. }));
         if let Some(fill) = paint("BG", false) {
             let _ = writeln!(frame.content, "q {fill}");
             frame.outline(round, 0.0);
@@ -224,7 +218,9 @@ impl Frame {
         }
         let radius = (w.min(h) / 2.0 - inset).max(0.0);
         let circle = kurbo::Circle::new((w / 2.0, h / 2.0), radius);
-        for element in kurbo::Shape::path_elements(&circle, 0.01) {
+        // A finer one takes ever more curves for a larger circle.
+        let tolerance = (radius * 1e-3).max(0.01);
+        for element in kurbo::Shape::path_elements(&circle, tolerance) {
             let _ = match element {
                 kurbo::PathEl::MoveTo(p) => writeln!(self.content, "{} {} m", num(p.x), num(p.y)),
                 kurbo::PathEl::CurveTo(a, b, p) => {
@@ -330,6 +326,7 @@ impl Frame {
         };
         let row = size * LEADING;
         let rows = ((self.size[1] - 2.0 * self.border) / row).max(1.0);
+        let values: BTreeSet<_> = values.iter().collect();
         let chosen = |option: &Choice| values.contains(&option.value);
         // The rows it was scrolled to, unless the choice is out of sight.
         let shown = first..first.saturating_add(rows as usize);

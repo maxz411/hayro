@@ -6,7 +6,7 @@ use hayro_edit::{
     Align, Changes, Choice, Control, Edit, Error, Face, Field, Form, Layer, OFF, form,
 };
 use hayro_syntax::Pdf;
-use hayro_syntax::object::{Dict, ObjectIdentifier};
+use hayro_syntax::object::{Array, Dict, ObjectIdentifier};
 use std::sync::Arc;
 
 fn id(number: u32) -> ObjectIdentifier {
@@ -74,6 +74,13 @@ fn saved(base: &Pdf, edits: Vec<Edit>) -> Pdf {
 
 fn field<'a>(form: &'a Form, name: &str) -> &'a Field {
     form.fields.iter().find(|f| f.name == name).unwrap()
+}
+
+/// The rows a choice field names, `/I`.
+fn rows(pdf: &Pdf, field: u32) -> Vec<u32> {
+    let field = pdf.xref().get::<Dict<'_>>(id(field)).unwrap();
+    let rows = field.get::<Array<'_>>("I");
+    rows.iter().flat_map(|rows| rows.iter::<u32>()).collect()
 }
 
 /// How many pixels of the given rectangle, in user space, are neither white
@@ -188,9 +195,9 @@ fn fills_every_kind() {
             vec![],
         ]
     );
-    // The rich text and the chosen rows no longer hold the value.
     let raw = |number| after.xref().get::<Dict<'_>>(id(number)).unwrap();
-    assert!(!raw(4).contains_key("RV") && !raw(13).contains_key("I"));
+    assert!(!raw(4).contains_key("RV"));
+    assert_eq!(rows(&after, 13), [0, 2]);
 
     let yellow = [255, 255, 0];
     assert!(ink(&after, [22, 362, 118, 378], yellow) > 60);
@@ -254,6 +261,78 @@ fn only_fields_with_a_value_are_filled() {
             Err(Error::NotAField(id(number)))
         );
     }
+}
+
+#[test]
+fn what_is_written_the_same_is_told_apart() {
+    let towns = "/FT /Ch /Opt [[(s) (Springfield)] [(s) (Shelbyville)] (Ogdenville)]";
+    let radio = |unison: u32, left: u32| {
+        format!(
+            "<< /Subtype /Widget /FT /Btn /Ff {} /T (radio{unison}) /Kids [] /Rect [{left} 20 {} 40] /F 4 >>",
+            32768 + (unison << 25),
+            left + 20,
+        )
+    };
+    let button = |parent: u32, left: u32| {
+        format!(
+            "<< /Subtype /Widget /Parent {parent} 0 R /Rect [{left} 20 {} 40] /F 4 /AP << /N << /On 14 0 R >> >> >>",
+            left + 20
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> /Annots [4 0 R 5 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>".into(),
+        format!("<< /Subtype /Widget {towns} /T (list) /V (s) /I [1] /Rect [20 300 120 345] /F 4 >>"),
+        format!("<< /Subtype /Widget {towns} /T (menu) /Ff 131072 /Rect [20 200 120 220] /F 4 >>"),
+        radio(0, 0),
+        radio(1, 0),
+        button(6, 20),
+        button(6, 50),
+        button(7, 80),
+        button(7, 110),
+        "<< /Subtype /Widget /FT /Tx /Ff 8192 /T (secret) /Rect [20 100 120 120] /F 4 >>".into(),
+        "null".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 15 >>\nstream\n0 0 20 20 re f\nendstream".into(),
+    ];
+    let objects: Vec<String> = objects.into();
+    let base = Pdf::new(pdf(&objects.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
+    let before = form(&base);
+    let Control::Choice { options, .. } = &field(&before, "list").control else {
+        panic!("not a choice");
+    };
+    assert_ne!(options[0].value, options[1].value);
+    assert_eq!(field(&before, "list").values, [options[1].value.as_str()]);
+    let on = |name: &str| -> Vec<String> {
+        let fields = before.fields.iter().filter(|f| f.name == name);
+        fields
+            .map(|f| match &f.control {
+                Control::Radio { on, .. } => on.clone(),
+                _ => panic!("not a radio button"),
+            })
+            .collect()
+    };
+    let (apart, unison) = (on("radio0"), on("radio1"));
+    assert!(apart[0] != apart[1] && unison[0] == unison[1]);
+
+    let second = options[1].value.as_str();
+    let after = saved(
+        &base,
+        vec![
+            fill(4, &[&options[0].value]),
+            fill(5, &[second]),
+            fill(6, &[&apart[1]]),
+            fill(7, &[&unison[1]]),
+        ],
+    );
+    assert_eq!((rows(&after, 4), rows(&after, 5)), (vec![0], vec![1]));
+    assert_eq!(field(&form(&after), "menu").values, [second]);
+    let dark = |left: usize| ink(&after, [left, 20, left + 20, 40], [255; 3]) > 0;
+    assert_eq!([20, 50, 80, 110].map(dark), [false, true, true, true]);
+
+    let edits = vec![fill(12, &["x"])];
+    let refused = Layer { edits }.apply(&base, None);
+    assert_eq!(refused, Err(Error::NotAField(id(12))));
 }
 
 #[test]
