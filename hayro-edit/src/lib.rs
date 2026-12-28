@@ -391,6 +391,14 @@ impl Layer {
     }
 }
 
+/// `pdf`'s bytes followed by an update that leaves only `pages`, in that
+/// order and each once, in its page tree: a few pages to hand to a printer,
+/// drawn as they were. The bytes still hold the others.
+pub fn with_pages(pdf: &Pdf, pages: &[usize]) -> Result<Vec<u8>, Error> {
+    let editable = Editable::new(pdf)?;
+    write::with_pages(pdf, editable.first_free, pages)
+}
+
 /// Why a layer couldn't be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
