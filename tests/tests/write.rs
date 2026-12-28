@@ -3,6 +3,7 @@ use crate::harness::runner::{Outcome, Test};
 use crate::harness::snapshot::{Suite, check};
 use crate::{interpreter_settings, load_pdf, render_pdf, try_load_pdf};
 use hayro::RenderSettings;
+use hayro::hayro_interpret::RenderContent;
 use hayro_syntax::object::dict::keys::{DECODE_PARMS, FILTER, GROUP};
 use hayro_syntax::object::{Dict, Stream};
 use hayro_syntax::{Filter, Pdf};
@@ -241,7 +242,7 @@ pub(crate) fn tests() -> Vec<Test> {
         })
     });
 
-    let units: [(&str, fn()); 5] = [
+    let units: [(&str, fn()); 6] = [
         (
             "write::dont_cache_page_references",
             dont_cache_page_references,
@@ -259,6 +260,7 @@ pub(crate) fn tests() -> Vec<Test> {
             "write::write_without_crypt_filters",
             write_without_crypt_filters,
         ),
+        ("write::pages_to_print", pages_to_print),
     ];
 
     snapshots
@@ -361,4 +363,72 @@ fn write_without_crypt_filters() {
         rc4.decoded().unwrap().as_ref(),
         b"0.6 0 0.6 rg 150 25 60 60 re f"
     );
+}
+
+fn pages_to_print() {
+    let form = |look: &str| {
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 200 300] /Length {} >>\nstream\n{look}\nendstream",
+            look.len()
+        )
+    };
+    let square = |flags: u32| {
+        format!("<< /Subtype /Square /F {flags} /Rect [0 0 200 300] /AP << /N 9 0 R >> >>")
+    };
+    let layered = |look: &str| form(look).replacen(" >>", " /OC 11 0 R >>", 1);
+    let source = document(&[
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [11 0 R] /D << /OFF [11 0 R] >> >> >>".into(),
+        "<< /Type /Pages /Count 3 /Kids [3 0 R 4 0 R] /MediaBox [0 0 200 300] /Resources << /XObject << /X 8 0 R >> >> >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Annots [{} {}] >>", square(4), square(6)),
+        "<< /Type /Pages /Parent 2 0 R /Count 2 /Kids [5 0 R 6 0 R] /Rotate 90 /Resources << /XObject << /X 10 0 R /Y 12 0 R >> >> >>".into(),
+        "<< /Type /Page /Parent 4 0 R /Contents 7 0 R /MediaBox [0 0 200 200] >>".into(),
+        format!("<< /Type /Page /Parent 4 0 R /Contents 7 0 R /Rotate 0 /Annots [{}] >>", square(0)),
+        "<< /Length 11 >>\nstream\n/X Do /Y Do\nendstream".into(),
+        form("1 0 0 rg 20 200 100 40 re f"),
+        form("0 1 0 rg 60 60 40 40 re f"),
+        form("0 0 1 rg 150 20 30 30 re f"),
+        "<< /Type /OCG /Name (Hidden) >>".into(),
+        layered("0 g 0 0 200 300 re f"),
+    ]);
+    let source = Pdf::new(source).unwrap();
+    let drawn = |pdf: &Pdf| {
+        let settings = RenderSettings::default();
+        render_pdf(pdf, "print", interpreter_settings(), &settings, None)
+    };
+    let mut expected = drawn(&source);
+    expected[2] = {
+        let mut settings = interpreter_settings();
+        settings.render_content = RenderContent::PAGE;
+        render_pdf(&source, "print", settings, &RenderSettings::default(), None).remove(2)
+    };
+
+    for chosen in [&[0][..], &[1], &[2, 0], &[0, 1, 2]] {
+        let printed = hayro_write::pages_to_print(&source, chosen).unwrap();
+        let has = |look: &[u8]| memchr::memmem::find(&printed, look).is_some();
+        assert_eq!(has(b"1 0 0 rg"), chosen.contains(&0));
+        assert_eq!(has(b"0 0 1 rg"), chosen != [0]);
+
+        let printed = drawn(&Pdf::new(printed).unwrap());
+        assert_eq!(printed.len(), chosen.len());
+        for (page, &index) in printed.iter().zip(chosen) {
+            assert!(*page == expected[index], "page {index} of {chosen:?}");
+        }
+    }
+    assert!(hayro_write::pages_to_print(&source, &[3]).is_err());
+}
+
+fn document(objects: &[String]) -> Vec<u8> {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f\r\n", objects.len() + 1);
+    for (index, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n\r\n", data.len()));
+        data.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let start = data.len();
+    data.extend_from_slice(xref.as_bytes());
+    let size = objects.len() + 1;
+    data.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n").as_bytes(),
+    );
+    data
 }
