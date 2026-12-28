@@ -1,8 +1,9 @@
 /*!
-Non-destructive annotation edits for PDF files read with `hayro-syntax`.
+Non-destructive edits of the annotations and forms of PDF files read with
+`hayro-syntax`.
 
 `hayro` never changes the bytes it opened. This crate keeps it that way: a
-[`Layer`] lists annotation edits, and [`Layer::update`] turns it into a PDF
+[`Layer`] lists edits of annotations and form fields, and [`Layer::update`] turns it into a PDF
 incremental update, bytes that go after the original file. Reading
 `original ++ update` with `hayro` then shows the edits, so what renders is
 exactly what a save writes.
@@ -35,6 +36,9 @@ std::fs::write("out.pdf", layer.apply(&pdf, None).unwrap()).unwrap();
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod fill;
+mod fonts;
+mod form;
 mod numbers;
 mod read;
 mod syntax;
@@ -46,6 +50,8 @@ use hayro_syntax::Pdf;
 use hayro_syntax::object::ObjectIdentifier;
 use kurbo::{Point, Rect};
 
+pub use fonts::Face;
+pub use form::{Align, Changes, Choice, Control, Field, Form, OFF, form};
 pub use read::{annotations, shared};
 pub use verify::Expected;
 
@@ -168,6 +174,8 @@ pub mod flags {
     pub const NO_ROTATE: u32 = 1 << 4;
     /// Not shown on screen.
     pub const NO_VIEW: u32 = 1 << 5;
+    /// Can't be changed by hand.
+    pub const READ_ONLY: u32 = 1 << 6;
 }
 
 /// An annotation found on a page.
@@ -182,7 +190,7 @@ pub struct Found {
     pub has_appearance: bool,
 }
 
-/// One annotation edit.
+/// One edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     /// Add an annotation to a page.
@@ -207,6 +215,15 @@ pub enum Edit {
         page: usize,
         /// The annotation's object, from [`Found::object`].
         object: ObjectIdentifier,
+    },
+    /// Give a field of the file's form a value.
+    Fill {
+        /// The field, from [`Field::object`].
+        field: ObjectIdentifier,
+        /// Its new value, as [`Field::values`] holds it.
+        values: Vec<String>,
+        /// Fonts for the characters the field's own can't write, best first.
+        faces: Vec<Face>,
     },
 }
 
@@ -264,7 +281,7 @@ impl Editable {
     }
 }
 
-/// A list of annotation edits over a PDF that is never modified.
+/// A list of edits over a PDF that is never modified.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
     /// The edits, applied in order.
@@ -391,6 +408,8 @@ pub enum Error {
         /// The object.
         object: ObjectIdentifier,
     },
+    /// The object isn't a field that holds a value.
+    NotAField(ObjectIdentifier),
     /// The update offset lies inside the base file.
     OffsetInsideBase,
     /// There was no random source for the initialization vectors AES needs.
@@ -417,6 +436,11 @@ impl core::fmt::Display for Error {
             Self::NotOnPage { page, object } => write!(
                 f,
                 "object {} {} is not an annotation on page {page}",
+                object.obj_number, object.gen_number
+            ),
+            Self::NotAField(object) => write!(
+                f,
+                "object {} {} is not a field that can be filled",
                 object.obj_number, object.gen_number
             ),
             Self::OffsetInsideBase => write!(f, "the update offset lies inside the base file"),

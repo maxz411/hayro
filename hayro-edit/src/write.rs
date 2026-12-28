@@ -13,6 +13,7 @@ use crate::tail::{self, Tail};
 use crate::verify::{Expected, Item};
 use crate::{Annotation, Edit, Error, Kind, Layer, Update, flags};
 use core::cell::Cell;
+use fields::Fill;
 use hayro_syntax::object::{Array, Dict, MaybeRef, ObjRef, Object, ObjectIdentifier};
 use hayro_syntax::page::Page;
 use hayro_syntax::reader::{Reader, ReaderExt};
@@ -20,6 +21,8 @@ use hayro_syntax::{Encryption, Pdf};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+
+mod fields;
 
 /// Keys of an annotation dictionary the model and the writer cover. A replaced
 /// annotation keeps every other entry.
@@ -142,10 +145,19 @@ pub(crate) fn write(
         false => BTreeSet::new(),
     };
 
+    let mut fills = BTreeMap::new();
     for (i, edit) in layer.edits.iter().enumerate() {
         let index = match edit {
             Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => {
                 *page
+            }
+            Edit::Fill {
+                field,
+                values,
+                faces,
+            } => {
+                fills.insert(*field, Fill { values, faces });
+                continue;
             }
         };
         let page = pdf.pages().get(index).ok_or(Error::PageOutOfRange(index))?;
@@ -230,7 +242,13 @@ pub(crate) fn write(
                     .items
                     .retain(|(_, id, _)| *id != Some(*object) && (popup.is_none() || *id != popup));
             }
+            Edit::Fill { .. } => {}
         }
+    }
+    if !fills.is_empty() {
+        u.fields(pdf, &fills)?;
+        let values = fills.iter().map(|(id, fill)| (*id, fill.values.to_vec()));
+        expected.filled = values.collect();
     }
 
     for (index, annots) in &pages {
@@ -502,17 +520,24 @@ impl Writer {
         } else {
             "<< >>"
         };
-        let content = match &self.crypt {
-            Some(crypt) => crypt.encrypt_stream(id, ap.content.as_bytes(), self.iv()),
-            None => ap.content.clone().into_bytes(),
-        };
-        let mut d = format!(
-            "<< /Type /XObject /Subtype /Form /BBox {} /Resources {resources} /Length {} >>\nstream\n",
-            rect(ap.bbox),
-            content.len(),
-        )
-        .into_bytes();
-        d.extend_from_slice(&content);
+        let entries = format!(
+            "/Type /XObject /Subtype /Form /BBox {} /Resources {resources}",
+            rect(ap.bbox)
+        );
+        self.stream(id, entries.as_bytes(), ap.content.as_bytes());
+    }
+
+    /// A stream of `content` with the given entries in its dictionary.
+    fn stream(&mut self, id: ObjectIdentifier, entries: &[u8], content: &[u8]) {
+        let encrypted = self
+            .crypt
+            .as_ref()
+            .map(|crypt| crypt.encrypt_stream(id, content, self.iv()));
+        let content = encrypted.as_deref().unwrap_or(content);
+        let mut d = b"<< ".to_vec();
+        d.extend_from_slice(entries);
+        let _ = write!(d, " /Length {} >>\nstream\n", content.len());
+        d.extend_from_slice(content);
         d.extend_from_slice(b"\nendstream");
         self.objects.insert(id, d);
     }

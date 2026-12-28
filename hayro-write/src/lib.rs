@@ -13,11 +13,11 @@ mod primitive;
 use crate::primitive::{WriteDirect, WriteIndirect};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use hayro_syntax::object::ObjRef;
-use hayro_syntax::object::Object;
 use hayro_syntax::object::dict::keys::{
-    COLORSPACE, EXT_G_STATE, FONT, GROUP, PATTERN, PROPERTIES, SHADING, XOBJECT,
+    ANNOTS, AP, AS, COLORSPACE, EXT_G_STATE, F, FONT, GROUP, N, OC, OCPROPERTIES, OUTPUT_INTENTS,
+    PATTERN, PRINT_SCALING, PROPERTIES, RECT, SHADING, USER_UNIT, VIEWER_PREFERENCES, XOBJECT,
 };
+use hayro_syntax::object::{Array, Dict, ObjRef, Object};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref};
 use rustc_hash::FxHashMap;
@@ -68,6 +68,57 @@ pub fn extract<'a>(
         root_refs: ctx.root_refs,
         page_tree_parent_ref: ctx.page_tree_parent_ref,
     })
+}
+
+/// Extract the given pages into a new PDF for a printer, with the annotations that print and
+/// with hidden layers still hidden.
+pub fn pages_to_print(pdf: &Pdf, page_indices: &[usize]) -> Result<Vec<u8>, ExtractionError> {
+    let pages = pdf.pages();
+    let mut next_ref = Ref::new(1);
+    let catalog_ref = next_ref.bump();
+    let new_ref = Box::new(|| next_ref.bump());
+    let mut ctx = ExtractionContext::new(new_ref, pdf, ChunkSettings::default());
+    ctx.print = true;
+
+    let mut kids = Vec::with_capacity(page_indices.len());
+    for &index in page_indices {
+        let page = pages
+            .get(index)
+            .ok_or(ExtractionError::InvalidPageIndex(index))?;
+        let page_ref = ctx.new_ref();
+        write_page(page, page_ref, index, &mut ctx)?;
+        kids.push(page_ref);
+    }
+
+    let mut output = pdf_writer::Pdf::new();
+    let mut catalog = output.catalog(catalog_ref);
+    catalog.pages(ctx.page_tree_parent_ref);
+    if let Some(source) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) {
+        copy_entries(
+            &source,
+            &[OCPROPERTIES, OUTPUT_INTENTS],
+            &mut ctx,
+            &mut catalog,
+        );
+        if let Some(preferences) = source.get::<Dict<'_>>(VIEWER_PREFERENCES) {
+            let mut output = catalog.insert(Name(VIEWER_PREFERENCES)).dict();
+            copy_entries(&preferences, &[PRINT_SCALING], &mut ctx, &mut output);
+        }
+    }
+    catalog.finish();
+
+    let count = kids.len() as i32;
+    output
+        .pages(ctx.page_tree_parent_ref)
+        .kids(kids)
+        .count(count);
+
+    write_dependencies(pdf, &mut ctx);
+    for chunk in ctx.chunks {
+        output.extend(&chunk);
+    }
+
+    Ok(output.finish())
 }
 
 /// The kind of object a page is extracted as.
@@ -134,6 +185,7 @@ struct ExtractionContext<'a> {
     cached_content_streams: FxHashMap<usize, Ref>,
     page_tree_parent_ref: Ref,
     chunk_settings: ChunkSettings,
+    print: bool,
 }
 
 impl<'a> ExtractionContext<'a> {
@@ -155,6 +207,7 @@ impl<'a> ExtractionContext<'a> {
             root_refs: Vec::new(),
             page_tree_parent_ref,
             chunk_settings,
+            print: false,
         }
     }
 
@@ -339,11 +392,65 @@ fn write_page(
 
     serialize_resources(page.resources(), ctx, &mut pdf_page);
 
+    if ctx.print {
+        if let Some(unit) = raw_dict.get::<f32>(USER_UNIT) {
+            pdf_page.user_unit(unit);
+        }
+
+        write_printed_annotations(raw_dict, ctx, &mut pdf_page);
+    }
+
     pdf_page.finish();
 
     ctx.chunks.push(chunk);
 
     Ok(())
+}
+
+fn write_printed_annotations(
+    page: &Dict<'_>,
+    ctx: &mut ExtractionContext<'_>,
+    pdf_page: &mut pdf_writer::writers::Page<'_>,
+) {
+    const HIDDEN: u32 = 1 << 1;
+    const PRINT: u32 = 1 << 2;
+    const NO_ZOOM: u32 = 1 << 3;
+    const NO_ROTATE: u32 = 1 << 4;
+
+    let Some(annotations) = page.get::<Array<'_>>(ANNOTS) else {
+        return;
+    };
+
+    let mut output = pdf_page.insert(Name(ANNOTS)).array();
+    for annotation in annotations.filter_iter::<Dict<'_>>() {
+        let flags = annotation.get::<u32>(F).unwrap_or(0);
+        let appearance = annotation
+            .get::<Dict<'_>>(AP)
+            .and_then(|appearance| appearance.get_raw::<Object<'_>>(N));
+        let Some(appearance) = appearance.filter(|_| flags & (HIDDEN | PRINT) == PRINT) else {
+            continue;
+        };
+
+        let mut dict = output.push().dict();
+        // Viewers draw a stamp's appearance as it is, but a widget's only with its form.
+        dict.pair(Name(b"Subtype"), Name(b"Stamp"));
+        dict.pair(Name(F), (flags & (PRINT | NO_ZOOM | NO_ROTATE)) as i32);
+        appearance.write_direct(dict.insert(Name(AP)).dict().insert(Name(N)), ctx);
+        copy_entries(&annotation, &[RECT, AS, OC], ctx, &mut dict);
+    }
+}
+
+fn copy_entries(
+    source: &Dict<'_>,
+    keys: &[&[u8]],
+    ctx: &mut ExtractionContext<'_>,
+    output: &mut pdf_writer::Dict<'_>,
+) {
+    for key in keys {
+        if let Some(value) = source.get_raw::<Object<'_>>(key) {
+            value.write_direct(output.insert(Name(key)), ctx);
+        }
+    }
 }
 
 fn write_xobject(

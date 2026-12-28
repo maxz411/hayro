@@ -631,9 +631,12 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "hayro",
+ "hayro-font",
  "hayro-syntax",
  "kurbo",
  "rayon",
+ "skrifa 0.50.0",
+ "subsetter",
 ]
 
 [[package]]
@@ -1524,6 +1527,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 dependencies = [
  "float-cmp",
+]
+
+[[package]]
+name = "subsetter"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38803281d1c23166c5ebcb455439a5d2afe711cc909cf88af72448c297756ad6"
+dependencies = [
+ "rustc-hash",
 ]
 
 [[package]]

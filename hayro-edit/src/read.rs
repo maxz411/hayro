@@ -65,7 +65,7 @@ pub fn shared(pdf: &Pdf) -> BTreeSet<ObjectIdentifier> {
 /// The renderer scales the form's `/BBox`, as `f32` through its `/Matrix`,
 /// onto the `/Rect`, as `f32`: that must be a finite, non-zero scale, or
 /// nothing shows.
-fn painted(dict: &Dict<'_>) -> bool {
+pub(crate) fn painted(dict: &Dict<'_>) -> bool {
     let stream = match dict
         .get::<Dict<'_>>("AP")
         .and_then(|ap| ap.get::<Object<'_>>("N"))
